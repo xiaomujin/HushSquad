@@ -1,16 +1,7 @@
-# HushSquad 服务器 systemd unit。
-#
-# 安装：
-#   useradd --system --home /var/lib/hushsquad --shell /usr/sbin/nologin hushsquad
-#   install -Dm755 target/release/hushsquad-server /usr/local/bin/hushsquad-server
-#   install -d -o hushsquad -g hushsquad /var/lib/hushsquad
-#   # 加账号（库与证书会在第一次启动时自动建在 /var/lib/hushsquad 下）
-#   sudo -u hushsquad hushsquad-server --db /var/lib/hushsquad/hushsquad.db adduser 你的名字
-#   systemctl daemon-reload && systemctl enable --now hushsquad-server
-#
-# 证书是**第一次启动时自动生成**的自签证书，客户端第一次连会记住它的指纹（TOFU），
-# 所以不需要把 cert.pem 拷来拷去。要换证书就删掉两个 pem 再重启。
-# 详见 docs/部署.md。
+# HushSquad 服务器 systemd unit，含默认安装路径。
+# install.sh 根据实际安装路径重写 Documentation、Group、WorkingDirectory、
+# ExecStart 和 ReadWritePaths。手动安装时也应保持这些指令和安装路径一致。
+# 服务第一次启动时在数据目录创建账号库与自签证书。
 
 [Unit]
 Description=HushSquad voice server (SFU)
@@ -23,20 +14,9 @@ Type=simple
 User=hushsquad
 Group=hushsquad
 WorkingDirectory=/var/lib/hushsquad
-ExecStart=/usr/local/bin/hushsquad-server \
-    --db /var/lib/hushsquad/hushsquad.db \
-    --cert /var/lib/hushsquad/cert.pem \
-    --key /var/lib/hushsquad/key.pem \
-    --bind 0.0.0.0:64738 \
-    --voice-bind 0.0.0.0:64739 \
-    --channel 大厅 --channel 游戏 \
-    --metrics-interval 60
+ExecStart=/usr/local/bin/hushsquad-server --db /var/lib/hushsquad/hushsquad.db --cert /var/lib/hushsquad/cert.pem --key /var/lib/hushsquad/key.pem --bind 0.0.0.0:64738 --voice-bind 0.0.0.0:64739 --channel 大厅 --channel 游戏 --metrics-interval 60
 
-# 注意 `--bind` 是控制面监听（`--control-bind` 不是有效参数，写了会「未知参数」退出）。
-# `--voice-host` 默认不给：语音面地址由客户端沿用自己连控制面用的那个地址，
-# 云主机（网卡是内网 IP、公网靠 NAT）与局域网都自动正确。
-# 只有语音面在另一台机器或另一个对外 IP 时，才在 ExecStart 里加一行：
-#   --voice-host voice.example.com \
+# --voice-host 默认省略，由客户端沿用连接控制面时使用的地址。
 
 Restart=on-failure
 RestartSec=3
