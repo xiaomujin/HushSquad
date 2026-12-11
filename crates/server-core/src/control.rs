@@ -138,7 +138,7 @@ impl Server {
             self.metrics_mut().control_rate_limited += 1;
             return vec![Action::send(
                 session_id,
-                error_msg(pb::ErrorCode::RateLimited, "控制消息超速", false),
+                error_reply(msg.request_id, pb::ErrorCode::RateLimited, "控制消息超速"),
             )];
         }
 
@@ -148,7 +148,7 @@ impl Server {
                 self.on_client_hello(session_id, request_id, hello, now_ms)
             }
             Some(Kind::Auth(auth)) => self.on_auth(session_id, request_id, auth),
-            Some(Kind::JoinChannel(join)) => self.on_join_channel(session_id, join),
+            Some(Kind::JoinChannel(join)) => self.on_join_channel(session_id, request_id, join),
             Some(Kind::LeaveChannel(_)) => self.on_leave_channel(session_id),
             Some(Kind::SetSelfState(state)) => self.on_set_self_state(session_id, state),
             Some(Kind::MoveUser(req)) => self.on_move_user(session_id, request_id, req),
@@ -388,84 +388,102 @@ impl Server {
         }
     }
 
-    fn on_join_channel(&mut self, session_id: SessionId, join: pb::JoinChannel) -> Vec<Action> {
+    fn on_join_channel(
+        &mut self,
+        session_id: SessionId,
+        request_id: u64,
+        join: pb::JoinChannel,
+    ) -> Vec<Action> {
         if !self.session(session_id).is_some_and(Session::is_ready) {
             self.metrics_mut().control_ignored += 1;
             return Vec::new();
         }
-        let channel_id: ChannelId = join.channel_id;
+        let channel_id = join.channel_id;
+        if self.session(session_id).and_then(|s| s.channel) == Some(channel_id) {
+            return vec![Action::send(
+                session_id,
+                envelope(
+                    request_id,
+                    Kind::UserJoined(pb::UserJoined {
+                        user: self.user_state(session_id),
+                    }),
+                ),
+            )];
+        }
         let Some(channel) = self.channel(channel_id) else {
             return vec![Action::send(
                 session_id,
-                error_msg(pb::ErrorCode::ChannelNotFound, "频道不存在", false),
+                error_reply(request_id, pb::ErrorCode::ChannelNotFound, "频道不存在"),
             )];
         };
         if channel.is_container() {
             return vec![Action::send(
                 session_id,
-                error_msg(pb::ErrorCode::PermissionDenied, "这是分组，不能加入", false),
+                error_reply(
+                    request_id,
+                    pb::ErrorCode::PermissionDenied,
+                    "这是分组，不能加入",
+                ),
             )];
         }
         if !channel.has_room(self.config().max_channel_users) {
             return vec![Action::send(
                 session_id,
-                error_msg(pb::ErrorCode::ChannelFull, "频道已满", false),
+                error_reply(request_id, pb::ErrorCode::ChannelFull, "频道已满"),
             )];
         }
 
-        self.apply_channel_move(session_id, channel_id)
+        self.apply_channel_move(session_id, channel_id, request_id)
     }
 
-    /// 把一个会话放进频道，并把「谁进了谁出了」广播出去。
-    ///
-    /// **调用方负责校验**（频道存在、不是分组、没满员、有权限）。抽出来是因为
-    /// 自己进频道（`JoinChannel`）和把别人移过去（`MoveUser`）之后的动作**必须一模一样**——
-    /// 两份实现迟早会漏掉「广播 channel_epoch」这种一句话。
-    fn apply_channel_move(&mut self, session_id: SessionId, channel_id: ChannelId) -> Vec<Action> {
-        // 先记下旧频道与它的同伴，离开时要通知他们。
+    /// 自己加入和管理员移动共用同一条路径。客户端持有全服成员表，移动只改成员的频道。
+    fn apply_channel_move(
+        &mut self,
+        session_id: SessionId,
+        channel_id: ChannelId,
+        join_request_id: u64,
+    ) -> Vec<Action> {
         let old_channel = self.session(session_id).and_then(|s| s.channel);
-        let old_peers = self.channel_peers(session_id);
         self.place_in_channel(session_id, channel_id);
-
-        let mut actions = Vec::new();
-        let Some(user_state) = self.user_state(session_id) else {
-            return actions;
+        let Some(user) = self.user_state(session_id) else {
+            return Vec::new();
         };
-        // 新频道的所有人（含自己）都收到 UserJoined。
-        let mut targets = self.channel_peers(session_id);
-        targets.push(session_id);
-        for to in targets {
-            actions.push(Action::send(
-                to,
-                envelope(
-                    0,
-                    Kind::UserJoined(pb::UserJoined {
-                        user: Some(user_state.clone()),
-                    }),
-                ),
-            ));
-        }
-        // 旧频道的同伴收到 UserLeft（他的 UserState.channel_id 已经变了）。
-        for to in old_peers {
-            if self.session(to).is_some_and(Session::is_ready) {
-                actions.push(Action::send(
-                    to,
-                    envelope(
-                        0,
-                        Kind::UserLeft(pb::UserLeft {
-                            user_id: user_state.user_id,
-                        }),
-                    ),
-                ));
-            }
-        }
+        let joined = Kind::UserJoined(pb::UserJoined { user: Some(user) });
+        let mut actions: Vec<_> = self
+            .sessions_ready()
+            .map(|session| {
+                let request_id = if session.id == session_id {
+                    join_request_id
+                } else {
+                    0
+                };
+                Action::send(session.id, envelope(request_id, joined.clone()))
+            })
+            .collect();
 
-        // **成员变了，epoch 就变了** —— 必须把新的频道快照推给所有相关的人，
-        // 否则客户端会继续用旧的 channel_epoch 发包，服务器一律判「过期」。
-        // 这是 P5 联调时才暴露的缺口：原来只在登录时发一次 ChannelSync。
+        // 成员变了，两个受影响的频道都要更新语音 epoch。
         actions.extend(self.broadcast_channel_state(channel_id));
         if let Some(old) = old_channel {
             actions.extend(self.broadcast_channel_state(old));
+        }
+        actions
+    }
+
+    fn broadcast_membership(&self, kind: Kind) -> Vec<Action> {
+        self.sessions_ready()
+            .map(|session| Action::send(session.id, envelope(0, kind.clone())))
+            .collect()
+    }
+
+    /// 连接结束后，移除成员，并更新原频道仍在线成员的语音 epoch。
+    pub(crate) fn session_departure_actions(
+        &self,
+        user_id: UserId,
+        channel: Option<ChannelId>,
+    ) -> Vec<Action> {
+        let mut actions = self.broadcast_membership(Kind::UserLeft(pb::UserLeft { user_id }));
+        if let Some(channel) = channel {
+            actions.extend(self.broadcast_channel_state(channel));
         }
         actions
     }
@@ -508,26 +526,14 @@ impl Server {
     }
 
     fn on_leave_channel(&mut self, session_id: SessionId) -> Vec<Action> {
-        if self.session(session_id).and_then(|s| s.channel).is_none() {
-            return Vec::new();
-        }
-        let Some(user_id) = self.session(session_id).map(|s| s.user_id) else {
+        let Some(channel) = self.session(session_id).and_then(|s| s.channel) else {
             return Vec::new();
         };
-        let peers = self.channel_peers(session_id);
         self.remove_from_channel(session_id);
-        let mut actions = vec![Action::send(
-            session_id,
-            envelope(0, Kind::UserLeft(pb::UserLeft { user_id })),
-        )];
-        for to in peers {
-            if self.session(to).is_some_and(Session::is_ready) {
-                actions.push(Action::send(
-                    to,
-                    envelope(0, Kind::UserLeft(pb::UserLeft { user_id })),
-                ));
-            }
-        }
+        let mut actions = self.broadcast_membership(Kind::UserUpdated(pb::UserUpdated {
+            user: self.user_state(session_id),
+        }));
+        actions.extend(self.broadcast_channel_state(channel));
         actions
     }
 
@@ -738,7 +744,7 @@ impl Server {
             // 已经在那儿了。不报错：右键点错一次不该弹窗。
             return Vec::new();
         }
-        self.apply_channel_move(target, req.channel_id)
+        self.apply_channel_move(target, req.channel_id, 0)
     }
 
     /// 改别人的服务器侧状态（被管理员静音 / 闭麦）。需要 `MUTE_OTHERS`。

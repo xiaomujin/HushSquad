@@ -41,8 +41,10 @@ use crate::supervisor;
 #[derive(Clone)]
 pub struct AppState {
     session: Arc<Mutex<Option<Session>>>,
-    voice: Arc<Mutex<VoiceMode>>,
+    voice: Arc<Mutex<ActiveVoiceSettings>>,
     ptt: Arc<Mutex<KeyBinding>>,
+    /// 串行化全局热键的注册、注销和换键，避免旧会话收尾与新会话注册互相覆盖。
+    pub(crate) ptt_operation: Arc<Mutex<()>>,
     /// 键现在注册着吗。与 `ptt` 分开：键可以改，注册状态是运行时事实。
     ptt_registered: Arc<AtomicBool>,
     /// 重连监督线程用的共享标志（代次 / 断开 / 立即重试 / 压掉重连期间的错误）。
@@ -53,8 +55,12 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             session: Arc::default(),
-            voice: Arc::new(Mutex::new(VoiceMode::Vad)),
+            voice: Arc::new(Mutex::new(ActiveVoiceSettings::from(&Config {
+                voice: VoiceMode::Vad,
+                ..Config::default()
+            }))),
             ptt: Arc::new(Mutex::new(KeyBinding::default())),
+            ptt_operation: Arc::default(),
             ptt_registered: Arc::default(),
             signals: Arc::default(),
         }
@@ -77,23 +83,35 @@ impl AppState {
         }
     }
 
-    /// 会话还活着吗。
-    pub(crate) fn session_alive(&self) -> bool {
-        self.session
-            .lock()
-            .map(|guard| guard.as_ref().is_some_and(|session| !session.is_finished()))
-            .unwrap_or(false)
+    /// 会话仍在频道中，且用户没有请求断开。
+    pub(crate) fn session_in_channel(&self) -> bool {
+        !self.is_stopping()
+            && self
+                .session
+                .lock()
+                .is_ok_and(|guard| guard.as_ref().is_some_and(Session::is_in_channel))
     }
 
     /// 当前说话方式。
     pub(crate) fn voice_mode(&self) -> VoiceMode {
-        self.voice.lock().map(|mode| *mode).unwrap_or_default()
+        self.voice
+            .lock()
+            .map(|voice| voice.mode)
+            .unwrap_or_default()
     }
 
-    pub(crate) fn set_voice_mode(&self, mode: VoiceMode) {
-        if let Ok(mut slot) = self.voice.lock() {
-            *slot = mode;
+    /// 活着的会话立即应用；退避期间的改动随下一次会话启动。
+    fn set_voice(&self, settings: ActiveVoiceSettings) -> Result<(), String> {
+        let mut voice = self.voice.lock().map_err(|_| "语音设置锁中毒".to_owned())?;
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| "会话状态锁中毒".to_owned())?;
+        if let Some(session) = session.as_ref().filter(|session| !session.is_finished()) {
+            session.send(settings.command());
         }
+        *voice = settings;
+        Ok(())
     }
 
     /// 当前按键绑定（克隆：调用方拿去注册，不持有锁）。
@@ -118,14 +136,40 @@ impl AppState {
         self.ptt_registered.store(registered, Ordering::Release);
     }
 
-    /// 换掉当前会话（重连用）。旧的那个已经自己退出了。
-    pub(crate) fn replace_session(&self, session: Session) {
-        if let Ok(mut slot) = self.session.lock() {
-            *slot = Some(session);
+    /// 重连时把最新语音设置应用到新会话。与 `set_voice` 使用同一个加锁顺序，
+    /// 一次改动要么写进启动配置，要么发给新会话的命令队列。
+    pub(crate) fn restart_session(
+        &self,
+        mut cfg: Config,
+        events: Channel<Event>,
+        app: AppHandle,
+        generation: u64,
+    ) -> Option<Arc<crate::session::Watcher>> {
+        let voice = self.voice.lock().ok()?;
+        let mut slot = self.session.lock().ok()?;
+        if self.generation() != generation || self.is_stopping() {
+            return None;
         }
+        voice.apply(&mut cfg);
+        let session = Session::start(cfg, events, app, Arc::clone(&self.signals));
+        let watcher = session.watcher();
+        *slot = Some(session);
+        Some(watcher)
     }
 
-    /// 重连监督线程的代次。
+    /// 取走该连接代次的会话。调用方须在锁释放后等待会话退出。
+    fn take_session(&self, generation: u64) -> Result<Option<Session>, String> {
+        let mut slot = self
+            .session
+            .lock()
+            .map_err(|_| "会话状态锁中毒".to_owned())?;
+        if self.generation() != generation {
+            return Ok(None);
+        }
+        Ok(slot.take())
+    }
+
+    /// 换代次后旧监督线程不再动当前会话。
     pub(crate) fn generation(&self) -> u64 {
         self.signals.generation()
     }
@@ -171,23 +215,45 @@ pub struct VoiceSettings {
 }
 
 impl VoiceSettings {
-    /// 变成一条会话指令。名字不认识就报错，不静默退回默认值——
-    /// 静默退回会让界面上选的东西与实际行为不一致，那种 bug 最难查。
-    fn into_command(self) -> Result<Command, String> {
-        Ok(Command::SetVoice {
+    fn parse(self) -> Result<ActiveVoiceSettings, String> {
+        Ok(ActiveVoiceSettings {
             mode: VoiceMode::parse(&self.mode)?,
-            // 限幅到门控有意义的一小段，避免界面传进来一个 +20 或 -200。
             threshold_db: self.threshold_db.clamp(-90.0, 0.0).round() as i16,
             preroll_frames: self.preroll_frames.min(10),
         })
     }
+}
 
-    /// 应用到客户端配置（连接前就要生效的那一份）。
-    fn apply(self, cfg: &mut Config) -> Result<(), String> {
-        cfg.voice = VoiceMode::parse(&self.mode)?;
-        cfg.vad_threshold_db = self.threshold_db.clamp(-90.0, 0.0);
-        cfg.preroll_frames = self.preroll_frames.min(10);
-        Ok(())
+#[derive(Clone, Copy)]
+struct ActiveVoiceSettings {
+    mode: VoiceMode,
+    threshold_db: i16,
+    preroll_frames: u32,
+}
+
+impl From<&Config> for ActiveVoiceSettings {
+    fn from(cfg: &Config) -> Self {
+        Self {
+            mode: cfg.voice,
+            threshold_db: cfg.vad_threshold_db.round() as i16,
+            preroll_frames: cfg.preroll_frames,
+        }
+    }
+}
+
+impl ActiveVoiceSettings {
+    fn apply(self, cfg: &mut Config) {
+        cfg.voice = self.mode;
+        cfg.vad_threshold_db = f32::from(self.threshold_db);
+        cfg.preroll_frames = self.preroll_frames;
+    }
+
+    fn command(self) -> Command {
+        Command::SetVoice {
+            mode: self.mode,
+            threshold_db: self.threshold_db,
+            preroll_frames: self.preroll_frames,
+        }
     }
 }
 
@@ -224,7 +290,7 @@ impl ConnectRequest {
             ..Config::default()
         };
         if let Some(voice) = self.voice {
-            voice.apply(&mut cfg)?;
+            voice.parse()?.apply(&mut cfg);
         }
         cfg.server = addr;
         match self.identity {
@@ -250,26 +316,35 @@ pub async fn connect(
 ) -> Result<(), String> {
     let inner = state.inner().clone();
     let cfg = request.into_config()?;
-    let mode = cfg.voice;
-    let notice = events.clone();
-    // 监督线程要用同一份配置重起会话（服务器地址、证书、身份、音频设备都在里面）。
+    let supervisor_events = events.clone();
+    // 监督线程复用连接参数，重连时再应用当前语音设置。
     let cfg_for_watch = cfg.clone();
     let for_blocking = inner.clone();
     let for_blocking_app = app.clone();
     // 新会话一开就把代次加一：上一条监督线程看到代次变了会自己退场，
     // 免得用户手动重连之后有两条线程抢着起会话。
+    let generation = inner.signals.bump();
     inner.signals.set_stopping(false);
     inner.signals.set_suppress_errors(false);
-    inner.signals.bump();
+    let _ = inner.take_retry_now();
     let signals = Arc::clone(&inner.signals);
     let watcher = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        // 旧会话可能正在同步全局热键，需要读取会话和语音设置。不能持锁等待它退出。
+        if let Some(previous) = for_blocking.take_session(generation)? {
+            previous.stop();
+        }
+        let mut voice = for_blocking
+            .voice
+            .lock()
+            .map_err(|_| "语音设置锁中毒".to_owned())?;
         let mut slot = for_blocking
             .session
             .lock()
             .map_err(|_| "会话状态锁中毒".to_owned())?;
-        if let Some(previous) = slot.take() {
-            previous.stop();
+        if for_blocking.generation() != generation || for_blocking.is_stopping() {
+            return Err("连接已取消".to_owned());
         }
+        *voice = ActiveVoiceSettings::from(&cfg);
         let session = Session::start(cfg, events, for_blocking_app, signals);
         let watcher = session.watcher();
         *slot = Some(session);
@@ -282,17 +357,11 @@ pub async fn connect(
     supervisor::watch(
         inner.clone(),
         cfg_for_watch,
-        notice.clone(),
+        supervisor_events,
         watcher,
-        app.clone(),
+        generation,
+        app,
     );
-
-    // 说话方式跟着连接一起生效：按住说话要在连上之后才注册热键（没连接时按键没意义）。
-    inner.set_voice_mode(mode);
-    if let Err(error) = ptt::sync(&app, &inner) {
-        // 注册失败不该让连接失败：会话已经在跑了，能听能说，只是没有按键。
-        let _ = notice.send(Event::Notice { message: error });
-    }
     Ok(())
 }
 
@@ -302,14 +371,11 @@ pub async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<()
     let inner = state.inner().clone();
     // 先告诉监督线程「别重连了」，再停会话：反过来的话它会看到会话结束、
     // 以为掉线了，立刻起一条新的。
+    let generation = inner.generation();
     inner.signals.set_stopping(true);
     let for_blocking = inner.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        let mut slot = for_blocking
-            .session
-            .lock()
-            .map_err(|_| "会话状态锁中毒".to_owned())?;
-        if let Some(session) = slot.take() {
+        if let Some(session) = for_blocking.take_session(generation)? {
             session.stop();
         }
         Ok(())
@@ -386,10 +452,7 @@ pub async fn set_voice(
         threshold_db,
         preroll_frames,
     };
-    let mode = VoiceMode::parse(&settings.mode)?;
-    let command = settings.into_command()?;
-    state.send(command)?;
-    state.set_voice_mode(mode);
+    state.set_voice(settings.parse()?)?;
     ptt::sync(&app, state.inner())
 }
 
@@ -423,6 +486,10 @@ pub async fn set_ptt_key(
 ) -> Result<String, String> {
     let inner = state.inner().clone();
     let binding = KeyBinding::parse(&key)?;
+    let _guard = inner
+        .ptt_operation
+        .lock()
+        .map_err(|_| "全局热键状态锁中毒".to_owned())?;
     let previous = inner.ptt_key();
     if inner.ptt_registered() {
         // 旧的还注册着：先收回来，否则新旧两个键会同时有效。
@@ -430,9 +497,9 @@ pub async fn set_ptt_key(
         inner.set_ptt_registered(false);
     }
     inner.set_ptt_key(binding.clone());
-    if let Err(error) = ptt::sync(&app, &inner) {
+    if let Err(error) = ptt::sync_locked(&app, &inner) {
         inner.set_ptt_key(previous);
-        let _ = ptt::sync(&app, &inner);
+        let _ = ptt::sync_locked(&app, &inner);
         return Err(error);
     }
     ptt::save(&binding)
@@ -642,4 +709,30 @@ pub fn selftest(kind: String) -> Result<(), String> {
         "自检（{kind}）还没接到会话上：测量代码在 audio-io 的 impulse 模块里，\
          但「播一段、录回来、算延迟」这条链路还没拼进客户端"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_applies_voice_settings_changed_during_backoff() {
+        let state = AppState::default();
+        let mut original_config = Config {
+            voice: VoiceMode::Open,
+            ..Config::default()
+        };
+        let latest = VoiceSettings {
+            mode: "ptt".to_owned(),
+            threshold_db: -46.5,
+            preroll_frames: 2,
+        };
+        state.set_voice(latest.parse().unwrap()).unwrap();
+
+        state.voice.lock().unwrap().apply(&mut original_config);
+
+        assert_eq!(original_config.voice, VoiceMode::Ptt);
+        assert!((original_config.vad_threshold_db - (-47.0)).abs() < f32::EPSILON);
+        assert_eq!(original_config.preroll_frames, 2);
+    }
 }

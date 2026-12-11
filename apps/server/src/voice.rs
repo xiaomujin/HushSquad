@@ -50,6 +50,7 @@ pub fn serve(socket: Arc<UdpSocket>, shared: Arc<Shared>) -> tokio::task::JoinHa
             };
             let mut server = shared.server.lock().expect("锁没中毒");
             server.handle_datagram(from, &mut packet[..n], now_ms(), &mut sink);
+            crate::control::enqueue_actions(&shared, server.take_close_actions());
         }
     })
 }

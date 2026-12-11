@@ -141,13 +141,22 @@ fn pretty_key(code: Code) -> String {
 /// 留着注册只会让那个键在别的程序里也用不了。
 #[must_use]
 pub fn wanted(state: &AppState) -> bool {
-    state.voice_mode() == VoiceMode::Ptt && state.session_alive()
+    state.voice_mode() == VoiceMode::Ptt && state.session_in_channel()
 }
 
 /// 让「注册状态」追上「该不该注册」。幂等：状态一致时什么都不做。
 ///
 /// **只能在非主线程上调**（见模块文档的坑 1）。
 pub fn sync<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> Result<(), String> {
+    let _guard = state
+        .ptt_operation
+        .lock()
+        .map_err(|_| "全局热键状态锁中毒".to_owned())?;
+    sync_locked(app, state)
+}
+
+/// 已持有 `ptt_operation` 的调用方用它完成换键。
+pub(crate) fn sync_locked<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> Result<(), String> {
     let want = wanted(state);
     if want == state.ptt_registered() {
         return Ok(());
@@ -180,12 +189,8 @@ pub fn on_shortcut<R: Runtime>(app: &AppHandle<R>, event: ShortcutEvent) {
     if state.send(Command::SetPtt(held)).is_ok() {
         return;
     }
-    // 会话已经没了：这个键留着没用，收回去。注销必须换线程做（坑 1）。
-    state.set_ptt_registered(false);
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let _ = app.global_shortcut().unregister_all();
-    });
+    // 换线程重算当前会话应否注册。期间可能已经接上新会话，不能直接注销全部键。
+    sync_after_session_change(app);
 }
 
 /// 从本地库读回上次设的键。读不到就用默认值 —— 一个存坏的键不该让程序起不来。
@@ -216,19 +221,11 @@ pub fn save(binding: &KeyBinding) -> Result<(), String> {
         .map_err(|error| format!("存按键失败：{error}"))
 }
 
-/// 会话线程结束之后调用：把注册状态清掉。
-///
-/// 会话是自己结束的（服务器关了、握手失败）时候，界面那边只会看到 `phase = error`，
-/// 没人会记得来注销热键。所以在会话收尾的地方调一下。
-pub fn on_session_finished<R: Runtime>(app: &AppHandle<R>) {
-    let state = app.state::<AppState>();
-    if !state.ptt_registered() {
-        return;
-    }
-    state.set_ptt_registered(false);
+/// 会话结束后按当前会话状态同步。收尾异步执行，以便正在停会话的调用者先释放会话锁。
+pub fn sync_after_session_change<R: Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
     std::thread::spawn(move || {
-        let _ = app.global_shortcut().unregister_all();
+        let _ = sync(&app, &app.state::<AppState>());
     });
 }
 

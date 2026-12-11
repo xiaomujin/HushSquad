@@ -176,8 +176,9 @@ fn joining_a_channel_notifies_both_sides() {
         .into_iter()
         .filter(|(_, m)| kind_of(m) == "user_joined")
         .collect();
-    assert_eq!(joined.len(), 1, "第一个人进频道只通知他自己");
-    assert_eq!(joined[0].0, a.id);
+    assert_eq!(joined.len(), 2, "还没进频道的人也应同步成员位置");
+    assert!(joined.iter().any(|(to, _)| *to == a.id));
+    assert!(joined.iter().any(|(to, _)| *to == b.id));
 
     let actions = join_channel(&mut s, b.id, lobby);
     let msgs = sent_messages(&actions);
@@ -219,13 +220,24 @@ fn leaving_a_channel_notifies_the_former_peers() {
     let msgs = sent_messages(&actions);
     let targets: Vec<_> = msgs
         .iter()
-        .filter(|(_, m)| kind_of(m) == "user_left")
-        .map(|(to, _)| *to)
+        .filter_map(|(to, msg)| {
+            let Some(Kind::UserUpdated(update)) = &msg.kind else {
+                return None;
+            };
+            assert_eq!(update.user.as_ref().unwrap().channel_id, 0);
+            Some(*to)
+        })
         .collect();
     assert!(targets.contains(&a.id));
     assert!(targets.contains(&b.id));
     assert!(s.session(a.id).unwrap().channel.is_none());
-    assert_eq!(s.channel(lobby).unwrap().members.len(), 1);
+    let channel = s.channel(lobby).unwrap();
+    assert_eq!(channel.members.len(), 1);
+    assert!(msgs.iter().any(|(to, msg)| {
+        *to == b.id
+            && matches!(&msg.kind, Some(Kind::ChannelUpdated(update))
+            if update.channel.as_ref().unwrap().channel_epoch == u32::from(channel.epoch))
+    }));
 }
 
 #[test]
@@ -281,8 +293,24 @@ fn channel_full_is_refused() {
     let a = join(&mut s, "alice", "alice-pw", 1);
     let b = join(&mut s, "bob", "bob-pw", 2);
     join_channel(&mut s, a.id, small);
-    let actions = join_channel(&mut s, b.id, small);
+    let epoch = s.channel(small).unwrap().epoch;
+    let request = || {
+        Kind::JoinChannel(pb::JoinChannel {
+            channel_id: small,
+            password: String::new(),
+        })
+    };
+    let repeated = send_control(&mut s, a.id, request(), 7);
+    let ack = sent_messages(&repeated);
+    assert_eq!(ack.len(), 1);
+    assert_eq!(ack[0].0, a.id);
+    assert_eq!(ack[0].1.request_id, 7);
+    assert_eq!(kind_of(ack[0].1), "user_joined");
+    assert_eq!(s.channel(small).unwrap().epoch, epoch);
+
+    let actions = send_control(&mut s, b.id, request(), 8);
     let msgs = sent_messages(&actions);
+    assert_eq!(msgs[0].1.request_id, 8);
     assert_eq!(kind_of(msgs[0].1), "error");
     let Some(Kind::Error(err)) = &msgs[0].1.kind else {
         unreachable!()

@@ -10,9 +10,10 @@
   let user = $state('');
   let password = $state('');
 
-  // 握手在后台线程上做：`busy` 只覆盖「把命令发出去」这一瞬间，
-  // 真正在等的是阶段变成 authenticating 之后、connected 之前。
-  const connecting = $derived(busy || app.phase === 'authenticating');
+  // 发出连接命令后，后台还需完成认证、绑定语音面和进频道。
+  const connecting = $derived(
+    busy || app.phase === 'authenticating' || app.phase === 'connected' || app.phase === 'joining',
+  );
 
   async function connect(): Promise<void> {
     if (connecting) return;

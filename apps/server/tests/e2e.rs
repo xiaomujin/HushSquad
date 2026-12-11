@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
+use client_core::roster::Roster;
 use hushsquad_server::{Shared, control, voice};
 use protocol::control::proto as pb;
 use protocol::control::proto::control_message::Kind;
@@ -80,13 +81,16 @@ impl Harness {
         let mut db = UserDb::new();
         db.add_user(1, "alice", "alice-pw", 1).expect("建用户");
         db.add_user(2, "bob", "bob-pw", 1).expect("建用户");
+        db.add_user(3, "carol", "carol-pw", 1).expect("建用户");
         let mut server = Server::new(ServerConfig {
             voice_host: "localhost".to_owned(),
             voice_port: voice_addr.port(),
             ..ServerConfig::default()
         });
         server.set_authenticator(Box::new(db));
+        // 两个频道便于测试切换时的成员同步。
         server.add_channel(0, "大厅");
+        server.add_channel(0, "小队");
 
         let shared = Arc::new(Shared {
             server: Mutex::new(server),
@@ -137,6 +141,7 @@ struct Client {
     seq: u32,
     /// 当前频道的 epoch（从 ChannelUpdated 拿）。
     channel_epoch: u16,
+    roster: Roster,
 }
 
 impl Client {
@@ -164,6 +169,7 @@ impl Client {
             voice_token: [0u8; 16],
             seq: 0,
             channel_epoch: 0,
+            roster: Roster::new(),
         };
 
         client.send_control(client.hello()).await;
@@ -247,6 +253,7 @@ impl Client {
             let mut buf = vec![0u8; 8192];
             loop {
                 while let Some(msg) = self.framer.poll_frame().expect("分帧") {
+                    self.roster.apply(&msg);
                     if predicate(&msg) {
                         return msg;
                     }
@@ -261,7 +268,7 @@ impl Client {
             .expect("等消息超时")
     }
 
-    async fn join(&mut self, channel_id: u32) {
+    async fn request_join(&mut self, channel_id: u32) {
         self.send_control(ControlMessage {
             protocol: PROTOCOL_VERSION,
             request_id: 3,
@@ -271,17 +278,32 @@ impl Client {
             })),
         })
         .await;
-        self.expect(|m| matches!(m.kind, Some(Kind::UserJoined(_))))
-            .await;
+    }
+
+    async fn join(&mut self, channel_id: u32) {
+        self.request_join(channel_id).await;
+        let sender_id = self.sender_id;
+        self.expect(|m| {
+            matches!(&m.kind, Some(Kind::UserJoined(joined)) if joined.user.as_ref().is_some_and(|u| u.sender_id == sender_id && u.channel_id == channel_id))
+        }).await;
         // 成员一变 epoch 就变，服务器会把新快照推过来；发包必须用这个新的。
-        let updated = self
-            .expect(|m| matches!(m.kind, Some(Kind::ChannelUpdated(_))))
-            .await;
-        let Some(Kind::ChannelUpdated(update)) = updated.kind else {
-            unreachable!()
-        };
-        self.channel_epoch = update.channel.expect("有频道").channel_epoch as u16;
+        self.expect(|m| {
+            matches!(&m.kind, Some(Kind::ChannelUpdated(update)) if update.channel.as_ref().is_some_and(|c| c.channel_id == channel_id))
+        }).await;
+        self.channel_epoch = self.roster.channels()[&channel_id].epoch;
         assert_ne!(self.channel_epoch, 0);
+    }
+
+    /// Drain everything queued before the Pong, applying it to the production roster.
+    async fn sync_roster(&mut self) {
+        self.send_control(ControlMessage {
+            protocol: PROTOCOL_VERSION,
+            request_id: 4,
+            kind: Some(Kind::Ping(pb::Ping { ts_us: 0 })),
+        })
+        .await;
+        self.expect(|m| m.request_id == 4 && matches!(m.kind, Some(Kind::Pong(_))))
+            .await;
     }
 
     /// 等一条 ChannelUpdated 并把 epoch 更新到最新。
@@ -469,4 +491,83 @@ async fn a_bad_password_is_rejected_over_tls() {
     let server = harness.shared.server.lock().expect("锁没中毒");
     assert_eq!(server.metrics().auth_failures, 1);
     assert_eq!(server.metrics().binds, 0, "没认证成功就不该有语音绑定");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clients_keep_seeing_each_other_after_switching_channels() {
+    let harness = Harness::start().await;
+    let mut alice = Client::connect(&harness, "alice", "alice-pw").await;
+    let mut bob = Client::connect(&harness, "bob", "bob-pw").await;
+    let mut carol = Client::connect(&harness, "carol", "carol-pw").await;
+    alice.join(1).await;
+    bob.join(1).await;
+    carol.join(1).await;
+
+    alice.join(2).await;
+    // Bob has already processed Alice's move before entering the same channel.
+    bob.sync_roster().await;
+    bob.join(2).await;
+    alice.sync_roster().await;
+    assert_eq!(
+        alice.roster.members_in(2).count(),
+        2,
+        "Alice should see Bob"
+    );
+    assert_eq!(bob.roster.members_in(2).count(), 2, "Bob should see Alice");
+    carol.sync_roster().await;
+    assert_eq!(carol.roster.members_in(1).count(), 1);
+    assert_eq!(carol.roster.members_in(2).count(), 2);
+
+    // Clicking the current channel again must neither hide anyone nor change the voice epoch.
+    let epoch = alice.roster.channels()[&2].epoch;
+    tokio::join!(alice.request_join(2), bob.request_join(2));
+    tokio::join!(alice.sync_roster(), bob.sync_roster());
+    assert_eq!(alice.roster.members_in(2).count(), 2);
+    assert_eq!(bob.roster.members_in(2).count(), 2);
+    assert_eq!(alice.roster.channels()[&2].epoch, epoch);
+
+    // Independent TLS connections switch concurrently. Each must converge on the same roster and epoch.
+    tokio::join!(alice.join(1), bob.join(1));
+    tokio::join!(alice.sync_roster(), bob.sync_roster(), carol.sync_roster());
+    let epoch = harness
+        .shared
+        .server
+        .lock()
+        .unwrap()
+        .channel(1)
+        .unwrap()
+        .epoch;
+    for client in [&alice, &bob, &carol] {
+        assert_eq!(client.roster.members_in(1).count(), 3);
+        assert_eq!(client.roster.members_in(2).count(), 0);
+        assert_eq!(client.roster.channels()[&1].epoch, epoch);
+    }
+
+    // A socket going away bumps the server epoch. The remaining client needs both updates.
+    let bob_user_id = bob.roster.self_user_id();
+    drop(bob);
+    alice
+        .expect(|m| matches!(&m.kind, Some(Kind::UserLeft(left)) if left.user_id == bob_user_id))
+        .await;
+    tokio::join!(alice.sync_roster(), carol.sync_roster());
+    assert_eq!(alice.roster.members_in(1).count(), 2);
+    assert_eq!(carol.roster.members_in(1).count(), 2);
+    let epoch = harness
+        .shared
+        .server
+        .lock()
+        .unwrap()
+        .channel(1)
+        .unwrap()
+        .epoch;
+    alice.channel_epoch = alice.roster.channels()[&1].epoch;
+    carol.channel_epoch = carol.roster.channels()[&1].epoch;
+    assert_eq!(alice.channel_epoch, epoch);
+    assert_eq!(carol.channel_epoch, epoch);
+    alice.bind_voice(harness.voice_addr).await;
+    carol.bind_voice(harness.voice_addr).await;
+    alice
+        .send_voice(harness.voice_addr, b"after-departure")
+        .await;
+    assert_eq!(carol.recv_voice().await, b"after-departure");
 }

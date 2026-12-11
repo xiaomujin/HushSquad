@@ -127,6 +127,8 @@ pub struct Server {
     events: std::collections::VecDeque<Event>,
     /// 因为队列满而丢掉的事件数。
     events_dropped: u64,
+    /// 会话可在 TLS、UDP 或超时扫描中结束。调用方在释放状态锁之前发送这些动作。
+    close_actions: Vec<Action>,
 }
 
 impl core::fmt::Debug for Server {
@@ -165,6 +167,7 @@ impl Server {
             scratch: Vec::with_capacity(protocol::MAX_ON_WIRE),
             events: std::collections::VecDeque::with_capacity(MAX_EVENTS),
             events_dropped: 0,
+            close_actions: Vec::new(),
         }
     }
 
@@ -524,7 +527,21 @@ impl Server {
             }
             self.metrics.sessions_closed += 1;
             self.emit(Event::SessionClosed { session: id });
+            if session.is_ready() {
+                self.close_actions
+                    .extend(self.session_departure_actions(session.user_id, session.channel));
+            }
+            self.close_actions.push(Action::Close {
+                session: id,
+                code: 0,
+                message: String::new(),
+            });
         }
+    }
+
+    /// 取走关闭会话引发的控制面消息和关连接动作。
+    pub fn take_close_actions(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.close_actions)
     }
 
     /// 回收「连接还在、人已经不在了」的会话。返回回收了几个。

@@ -12,10 +12,10 @@ class AppState {
   /** 自己的权限位图（ADR-0016）。只用来决定界面，不当安全边界。 */
   perms = $state(0);
   /** 管理面板拿到的账号列表。 */
-  accounts = $state<Account[]>([]);
+  accounts = $state<Account[] | null>(null);
   selfChannel = $state(0);
 
-  meters = $state<Meters>({ talking: false, self_level: 0, tx: false, gate: false, vad: 0, frames_sent: 0, chain_ms: 10, levels: {} });
+  meters = $state<Meters>(emptyMeters());
   net = $state<Net | null>(null);
 
   view = $state<View>('grid');
@@ -76,6 +76,14 @@ class AppState {
   channelName = $derived(this.channels.find((c) => c.id === this.selfChannel)?.name ?? '');
   /** 在房间里看到的成员：本频道的人（v1 只听本频道）。 */
   roomMembers = $derived(this.members.filter((m) => m.channel_id === this.selfChannel));
+
+  resetSessionDetails(): void {
+    this.accounts = null;
+    this.accountsFocus = 0;
+    this.net = null;
+    this.meters = emptyMeters();
+    this.pttRegistered = false;
+  }
 
   /** 一条非致命提示：3 秒后自己消失（后一条覆盖前一条，不排队）。 */
   notify(message: string): void {
@@ -144,6 +152,10 @@ class AppState {
   isCollapsed(id: number): boolean {
     return this.collapsed.includes(id);
   }
+}
+
+function emptyMeters(): Meters {
+  return { talking: false, self_level: 0, tx: false, gate: false, vad: 0, frames_sent: 0, chain_ms: 10, levels: {} };
 }
 
 export const app = new AppState();

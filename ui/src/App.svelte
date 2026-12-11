@@ -4,6 +4,7 @@
   import RoomScreen from './components/RoomScreen.svelte';
   import SettingsScreen from './components/SettingsScreen.svelte';
   import { backend } from './lib/backend';
+  import { menu } from './lib/menu.svelte';
   import { app } from './lib/state.svelte';
 
   /** 把 Rust 侧的按键状态读回来。注册与否只有那边知道（它掌握说话方式与会话）。 */
@@ -18,6 +19,10 @@
     }
   }
 
+  function hasRoomSession(): boolean {
+    return app.phase === 'in_channel' || app.phase === 'joining';
+  }
+
   // 后端事件 → 镜像。低频事件走这里；高频电平也在同一条流上（Tauri 侧是 Channel<T>）。
   backend.subscribe({
     onPhase(phase, error) {
@@ -28,6 +33,10 @@
       if (app.phase === 'reconnecting' && transient) return;
       app.phase = phase;
       app.error = error;
+      if (phase === 'authenticating' || phase === 'reconnecting' || phase === 'disconnected' || phase === 'error') {
+        app.resetSessionDetails();
+        menu.close();
+      }
       // 断线后本机的静音/闭听不会保留（新会话从「开麦、不闭听」开始），
       // 界面跟着复位，否则按钮会显示一个已经不存在的状态。
       if (phase === 'disconnected' || phase === 'error') {
@@ -59,16 +68,16 @@
       }
     },
     onMeters(meters) {
-      app.meters = meters;
+      if (hasRoomSession()) app.meters = meters;
     },
     onPerms(perms) {
       app.perms = perms;
     },
     onAccounts(accounts) {
-      app.accounts = accounts;
+      if (hasRoomSession()) app.accounts = accounts;
     },
     onNet(net) {
-      app.net = net;
+      if (hasRoomSession()) app.net = net;
     },
     onNotice(message) {
       // 服务器拒绝了一次操作：提示一下就好，连接和语音都不受影响。

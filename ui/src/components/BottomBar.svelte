@@ -30,7 +30,8 @@
       class="ptt"
       class:on={sending}
       class:off={reconnecting || selfMute}
-      onclick={() => backend.setSelf({ mute: !selfMute })}
+      disabled={reconnecting}
+      onclick={() => void backend.setSelf({ mute: !selfMute }).catch((error) => app.notify(String(error)))}
     >
       <i class="vad"></i>{reconnecting ? modeLabel : selfMute ? '已静音' : sending ? '正在发送' : modeLabel}
     </button>
@@ -61,7 +62,8 @@
       class="act"
       class:on={selfMute}
       aria-pressed={selfMute}
-      onclick={() => backend.setSelf({ mute: !selfMute })}
+      disabled={reconnecting}
+      onclick={() => void backend.setSelf({ mute: !selfMute }).catch((error) => app.notify(String(error)))}
     >
       {selfMute ? '取消静音' : '静音'}
     </button>
@@ -69,7 +71,8 @@
       class="act"
       class:on={deafen}
       aria-pressed={deafen}
-      onclick={() => backend.setSelf({ deafen: !deafen })}
+      disabled={reconnecting}
+      onclick={() => void backend.setSelf({ deafen: !deafen }).catch((error) => app.notify(String(error)))}
     >
       {deafen ? '取消闭听' : '闭听'}
     </button>

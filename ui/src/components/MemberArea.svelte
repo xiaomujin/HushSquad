@@ -76,7 +76,7 @@
 </script>
 
 {#if app.view === 'grid'}
-  <div class="tiles" role="list">
+  <div class="tiles" role="list" inert={app.phase === 'reconnecting'}>
     {#each app.roomMembers as m (m.user_id)}
       <div
         role="listitem"
@@ -124,7 +124,7 @@
     {/each}
   </div>
 {:else}
-  <div class="list" role="list">
+  <div class="list" role="list" inert={app.phase === 'reconnecting'}>
     {#each app.roomMembers as m (m.user_id)}
       <div
         role="listitem"

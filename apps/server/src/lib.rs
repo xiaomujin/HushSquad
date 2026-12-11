@@ -465,7 +465,9 @@ async fn metrics_loop(shared: Arc<Shared>, control: tokio::task::JoinHandle<()>)
             _ = sweeper.tick() => {
                 let reaped = {
                     let mut server = shared.server.lock().expect("锁没中毒");
-                    server.sweep_idle(now_ms())
+                    let reaped = server.sweep_idle(now_ms());
+                    control::enqueue_actions(&shared, server.take_close_actions());
+                    reaped
                 };
                 if reaped > 0 {
                     println!("回收了 {reaped} 条僵尸会话（超过 ping_timeout 没有任何数据）");

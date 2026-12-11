@@ -6,17 +6,19 @@
   let { onclose }: { onclose: () => void } = $props();
 
   const canAdmin = $derived(app.can(PERM.ADMIN));
+  const canManageAccounts = $derived(canAdmin && (app.phase === 'in_channel' || app.phase === 'joining'));
   /** 下拉里能选的角色：服主位只能由服主转移，不放进下拉。 */
   const assignable = ROLES.filter((role) => role.id !== 'owner');
 
   /** 服务器页：一打开就拉一次账号列表（含离线的）。 */
   $effect(() => {
-    if (app.settingsTab === 'server' && canAdmin) {
-      void backend.listUsers().catch(() => {});
+    if (app.settingsTab === 'server' && canManageAccounts) {
+      void backend.listUsers().catch((error) => app.notify(String(error)));
     }
   });
 
   async function setRole(userId: number, perms: number): Promise<void> {
+    if (!canManageAccounts || !app.accounts?.some((account) => account.user_id === userId)) return;
     try {
       await backend.setUserPerms(userId, perms);
       // 服务器会把 PermsChanged 发给本人和所有管理员，但**不广播别人的**权限，
@@ -173,10 +175,14 @@
         <h2>服务器</h2>
         <div class="group">
           <div class="g-h">账号与角色</div>
-          {#if !canAdmin}
+          {#if app.phase === 'reconnecting'}
+            <div class="tiny">重连中，暂时无法管理账号。</div>
+          {:else if !canAdmin}
             <div class="tiny">只有管理员能看这一页。</div>
+          {:else if app.accounts === null}
+            <div class="tiny">等待服务器返回账号列表…</div>
           {:else if app.accounts.length === 0}
-            <div class="tiny">还没有账号，或者这台服务器没接账号管理。</div>
+            <div class="tiny">还没有账号。</div>
           {:else}
             <table class="acct">
               <thead>

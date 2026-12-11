@@ -34,7 +34,7 @@ use hushsquad_client::host::Phase;
 use tauri::ipc::Channel;
 
 use crate::ipc::AppState;
-use crate::session::{Event, Session, Watcher};
+use crate::session::{Event, Watcher};
 
 /// 最多重连几次。10 次 × 退避（0.5…16 秒）≈ 一分半，够熬过服务器重启与 Wi-Fi 切换。
 const MAX_ATTEMPTS: u32 = 10;
@@ -52,9 +52,9 @@ pub fn watch(
     cfg: Config,
     events: Channel<Event>,
     first: Arc<Watcher>,
+    generation: u64,
     app: tauri::AppHandle,
 ) {
-    let generation = state.generation();
     let _ = thread::Builder::new()
         .name("hushsquad-reconnect".to_owned())
         .spawn(move || run(state, cfg, events, first, generation, app));
@@ -75,6 +75,7 @@ fn run(
     // 那个了，它的 `reached_channel()` 当然是 false，拿它判断会让监督线程在第一次
     // 重连失败时就悄悄退场（这个坑真踩过，症状是「界面停在连接页，服务器起来也不回来」）。
     let mut ever_reached = false;
+    let mut last_channel = None;
     loop {
         // ---- 1. 等这条会话结束 ----
         while !watcher.is_finished() {
@@ -87,6 +88,7 @@ fn run(
             return;
         }
         ever_reached |= watcher.reached_channel();
+        last_channel = watcher.channel().or(last_channel);
         if !ever_reached {
             return;
         }
@@ -120,17 +122,15 @@ fn run(
         // `Config.channel` 是「名字或 id」的字符串，纯数字就是 id——所以把上次的
         // 频道 id 直接写进去，改名也不影响（id 不变）。
         let mut next = cfg.clone();
-        if let Some(channel) = watcher.channel() {
+        if let Some(channel) = last_channel {
             next.channel = channel.to_string();
         }
-        let session = Session::start(
-            next,
-            events.clone(),
-            app.clone(),
-            Arc::clone(&state.signals),
-        );
-        watcher = session.watcher();
-        state.replace_session(session);
+        let Some(next_watcher) =
+            state.restart_session(next, events.clone(), app.clone(), generation)
+        else {
+            return;
+        };
+        watcher = next_watcher;
 
         // ---- 4. 等它进频道；进了就把次数清零（下一次掉线重新从 0.5 秒开始）----
         let deadline = Instant::now() + Duration::from_secs(20);

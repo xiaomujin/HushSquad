@@ -36,16 +36,23 @@
     return app.members.some((m) => m.channel_id === channelId && (app.meters.levels[m.user_id] ?? 0) > 0.25);
   }
 
-  async function activate(id: number, isContainer: boolean, hasChildren: boolean): Promise<void> {
-    if (isContainer) {
+  async function join(id: number): Promise<void> {
+    if (app.phase === 'reconnecting') return;
+    // Rust 会按已确认的频道去重。照常转发点击当前频道的意图，
+    // 这样刚点了别处就点回来时也有效，即使界面还没收到切换中的状态。
+    try {
+      await backend.joinChannel(id);
+    } catch (error) {
+      app.notify(String(error));
+    }
+  }
+
+  function activate(id: number, isContainer: boolean, hasChildren: boolean): void {
+    if (isContainer || (hasChildren && app.isCollapsed(id))) {
       app.toggleCollapsed(id);
       return;
     }
-    if (hasChildren && app.isCollapsed(id)) {
-      app.toggleCollapsed(id);
-      return;
-    }
-    await backend.joinChannel(id);
+    void join(id);
   }
 
   /** 灰掉一项：**显示但不可点**，并说明要什么权限（ADR-0016 §6.4）。 */
@@ -64,20 +71,23 @@
     const canCreate = app.can(PERM.CREATE_CHANNEL);
     const canManage = app.can(PERM.MANAGE_CHANNEL);
     const full = channel.max_users > 0 && channel.members >= channel.max_users;
-    // 「加入」灰掉时要说清楚原因，否则用户会以为点了没反应。
+    const current = channel.id === app.selfChannel;
+    // 切换中允许选择原频道。服务器确认后，Rust 会判断是否还需要回去。
     const blocked = isContainer
       ? '分组不可加入'
-      : channel.id === app.selfChannel
-        ? '已经在这个频道'
-        : full
-          ? '频道已满'
-          : '';
+      : app.phase === 'reconnecting'
+        ? '正在重连'
+        : current && app.phase !== 'joining'
+          ? '已经在这个频道'
+          : !current && full
+            ? '频道已满'
+            : '';
     const items: MenuItem[] = [
       {
         label: '加入频道',
         enabled: blocked === '',
         hint: blocked === '' ? undefined : blocked,
-        run: () => void backend.joinChannel(channel.id),
+        run: () => void join(channel.id),
       },
       { separator: true, label: '' },
       gated('新建子频道…', canCreate, () => openCreate(channel.id)),

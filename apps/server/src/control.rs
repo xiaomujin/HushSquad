@@ -1,14 +1,11 @@
-//! TLS 1.3 控制面：一条 TCP 连接一个会话。
-//!
-//! 每条连接两个方向：读（客户端消息 → 状态机）与写（状态机 → 客户端）。
-//! 写有两个来源：本连接的应答，以及**别的连接**推过来的广播（有人进频道了之类），
-//! 后者走 {@Shared::outbox@} 里的无界通道 —— 所以这里用 `tokio::select!` 同时等两边。
+//! TLS 1.3 控制面。一条连接的回复和广播走同一个 FIFO。
+//! 服务器在状态锁内按变更顺序入队，连接在锁外写 TLS。
 
 use std::path::Path;
 use std::sync::Arc;
 
 use protocol::{Framer, encode_frame};
-use server_core::{Action, SessionId};
+use server_core::Action;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -135,8 +132,15 @@ async fn handle(
 
     let mut framer = Framer::new();
     let mut buf = vec![0u8; 8 * 1024];
-    let result = loop {
+    let result = 'session: loop {
         tokio::select! {
+            biased;
+            bytes = rx.recv() => {
+                let Some(bytes) = bytes else { break Ok(()); };
+                if let Err(e) = writer.write_all(&bytes).await {
+                    break Err(format!("写失败：{e}"));
+                }
+            }
             read = reader.read(&mut buf) => {
                 let n = match read {
                     Ok(0) => break Ok(()),
@@ -150,74 +154,56 @@ async fn handle(
                     let frame = match framer.poll_frame() {
                         Ok(Some(msg)) => msg,
                         Ok(None) => break,
-                        Err(_) => break,
+                        Err(e) => break 'session Err(format!("分帧失败：{e}")),
                     };
-                    let actions = {
-                        let mut server = shared.server.lock().expect("锁没中毒");
-                        server.handle_control(session_id, frame, now_ms())
-                    };
-                    match dispatch(&shared, session_id, actions, &mut writer).await {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(e) => return Err(e),
+                    let mut server = shared.server.lock().expect("锁没中毒");
+                    let actions = server.handle_control(session_id, frame, now_ms());
+                    enqueue_actions(&shared, actions);
+                    if rx.is_closed() {
+                        break;
                     }
-                }
-            }
-            Some(bytes) = rx.recv() => {
-                if let Err(e) = writer.write_all(&bytes).await {
-                    break Err(format!("写失败：{e}"));
                 }
             }
         }
     };
 
-    shared.outbox.lock().expect("锁没中毒").remove(&session_id);
-    {
-        let mut server = shared.server.lock().expect("锁没中毒");
-        server.close_session(session_id);
-    }
+    let mut server = shared.server.lock().expect("锁没中毒");
+    server.close_session(session_id);
+    enqueue_actions(&shared, server.take_close_actions());
     result
 }
 
-/// 执行一批动作。返回 `false` 表示这个会话要被关掉。
-async fn dispatch<W>(
-    shared: &Arc<Shared>,
-    me: SessionId,
-    actions: Vec<Action>,
-    writer: &mut W,
-) -> Result<bool, String>
-where
-    W: AsyncWriteExt + Unpin,
-{
-    let mut keep = true;
+/// 调用方持有服务器状态锁，保证入队顺序与状态变更顺序一致。这里没有网络 I/O。
+pub(crate) fn enqueue_actions(shared: &Shared, actions: Vec<Action>) {
+    if actions.is_empty() {
+        return;
+    }
+    let mut outbox = shared.outbox.lock().expect("锁没中毒");
     for action in actions {
         match action {
             Action::Send { to, msg } => {
-                let mut frame = Vec::new();
-                encode_frame(&msg, &mut frame).map_err(|e| format!("编码失败：{e}"))?;
-                if to == me {
-                    writer
-                        .write_all(&frame)
-                        .await
-                        .map_err(|e| format!("写失败：{e}"))?;
-                } else {
-                    // 先把发送端克隆出来，别在持有锁的时候 await。
-                    let sender = shared.outbox.lock().expect("锁没中毒").get(&to).cloned();
-                    if let Some(sender) = sender {
-                        let _ = sender.send(frame);
+                if let Some(sender) = outbox.get(&to) {
+                    let mut frame = Vec::new();
+                    match encode_frame(&msg, &mut frame) {
+                        Ok(()) => {
+                            let _ = sender.send(frame);
+                        }
+                        Err(e) => {
+                            eprintln!("会话 {to} 控制消息编码失败：{e}");
+                            outbox.remove(&to);
+                        }
                     }
                 }
             }
             Action::Close {
                 session, message, ..
             } => {
-                if session == me {
-                    keep = false;
+                // 删除唯一发送端。连接写完排队的消息（包括错误回复）后退出。
+                outbox.remove(&session);
+                if !message.is_empty() {
+                    eprintln!("会话 {session} 关闭：{message}");
                 }
-                // 只记事件，不记内容。
-                eprintln!("会话 {session} 关闭：{message}");
             }
         }
     }
-    Ok(keep)
 }

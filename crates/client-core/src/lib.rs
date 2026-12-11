@@ -58,8 +58,17 @@ pub enum ClientAction {
     },
     /// 频道 / 成员镜像变了，UI 该重画。
     RosterChanged,
+    /// 服务器确认了本会话发起的加入请求。
+    JoinConfirmed {
+        /// 原请求 ID。
+        request_id: u64,
+        /// 确认加入的频道。
+        channel_id: u32,
+    },
     /// 服务器报错。
     ServerError {
+        /// 原请求 ID。0 表示服务器主动发来的错误。
+        request_id: u64,
         /// 错误码。
         code: u32,
         /// 人类可读信息。
@@ -549,6 +558,7 @@ impl Client {
                 } else {
                     self.state = ClientState::Closed;
                     actions.push(ClientAction::ServerError {
+                        request_id: msg.request_id,
                         code: result.error_code,
                         message: result.message.clone(),
                         fatal: true,
@@ -556,11 +566,24 @@ impl Client {
                     actions.push(ClientAction::Closed);
                 }
             }
+            Some(Kind::UserJoined(joined)) => {
+                if msg.request_id != 0
+                    && let Some(user) = joined.user
+                    && user.user_id != 0
+                    && user.user_id == self.roster.self_user_id()
+                {
+                    actions.push(ClientAction::JoinConfirmed {
+                        request_id: msg.request_id,
+                        channel_id: user.channel_id,
+                    });
+                }
+            }
             Some(Kind::Error(err)) => {
                 if err.fatal {
                     self.state = ClientState::Closed;
                 }
                 actions.push(ClientAction::ServerError {
+                    request_id: msg.request_id,
                     code: err.code,
                     message: err.message,
                     fatal: err.fatal,

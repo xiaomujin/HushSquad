@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use hushsquad_client::config::Config;
 use hushsquad_client::host::{AccountView, Command, Host, MetersView, NetView, Phase, StateView};
 use serde::Serialize;
+use tauri::Manager as _;
 use tauri::ipc::Channel;
 
 /// 指令队列上限。界面上连点几下也就几条；攒到 64 条说明消费端已经卡住了，
@@ -148,6 +149,7 @@ struct HostRef {
     bridge: Arc<Bridge>,
     watcher: Arc<Watcher>,
     signals: Arc<crate::supervisor::Signals>,
+    app: tauri::AppHandle,
 }
 
 impl Host for HostRef {
@@ -156,10 +158,13 @@ impl Host for HostRef {
         self.watcher
             .phase
             .store(phase_code(state.phase), Ordering::Release);
-        if state.phase == Phase::InChannel {
-            self.watcher.reached.store(true, Ordering::Release);
+        if state.phase == Phase::InChannel && !self.watcher.reached.swap(true, Ordering::AcqRel) {
+            let app_state = self.app.state::<crate::ipc::AppState>();
+            if let Err(message) = crate::ptt::sync(&self.app, app_state.inner()) {
+                self.notice(&message);
+            }
         }
-        if state.self_channel != 0 {
+        if state.phase == Phase::InChannel && state.self_channel != 0 {
             self.watcher
                 .channel
                 .store(state.self_channel, Ordering::Release);
@@ -250,6 +255,7 @@ impl Session {
                                 bridge: host,
                                 watcher: watcher_for_host,
                                 signals: signals_for_host,
+                                app: app.clone(),
                             })),
                         ))
                     });
@@ -258,7 +264,7 @@ impl Session {
                     eprintln!("会话结束：{error}");
                 }
                 watcher_for_thread.finished.store(true, Ordering::Release);
-                crate::ptt::on_session_finished(&app);
+                crate::ptt::sync_after_session_change(&app);
             })
             .ok();
         Self {
@@ -295,6 +301,12 @@ impl Session {
             }
             let _ = thread.join();
         }
+    }
+
+    /// 会话已成功进入频道，并且还没有退出。
+    #[must_use]
+    pub fn is_in_channel(&self) -> bool {
+        self.watcher.reached_channel() && !self.watcher.is_finished()
     }
 
     /// 会话线程是否已经退出。

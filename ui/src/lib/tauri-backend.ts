@@ -71,7 +71,9 @@ export class TauriBackend implements Backend {
     }
     this.#handlers?.onPhase('authenticating');
     const events = new Channel<WireEvent>();
-    events.onmessage = (event) => this.#dispatch(event);
+    events.onmessage = (event) => {
+      if (this.#events === events) this.#dispatch(event);
+    };
     this.#events = events;
     try {
       // `trust` 不传：v1 的信任策略是 TOFU（第一次记住指纹、变了就拒绝），
@@ -81,15 +83,19 @@ export class TauriBackend implements Backend {
         events,
       });
     } catch (error) {
-      this.#handlers?.onPhase('error', String(error));
+      if (this.#events === events) this.#handlers?.onPhase('error', String(error));
       throw error;
     }
   }
 
   async disconnect(): Promise<void> {
+    const events = this.#events;
     await invoke('disconnect');
-    this.#events = null;
-    this.#handlers?.onPhase('disconnected');
+    if (this.#events === events) {
+      if (events) events.onmessage = () => {};
+      this.#events = null;
+      this.#handlers?.onPhase('disconnected');
+    }
   }
 
   /** 重连期间那颗「立即重试」：让监督线程别再等退避，现在就连。 */

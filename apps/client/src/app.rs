@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use audio_core::receive::{IncomingPacket, PcmReceiver, ReceivePath};
 use audio_core::{AudioCodec, GateConfig, TxGate};
-use client_core::{Client, ClientAction, ClientState, Incoming};
+use client_core::{Client, ClientAction, ClientState, Incoming, Roster};
 use protocol::ControlMessage;
 use protocol::encode_frame;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
@@ -72,12 +72,12 @@ const PCM_FRAMES: usize = 4;
 const CONTROL_BUF: usize = 8 * 1024;
 const VOICE_BUF: usize = 1500;
 const OUT_BUF: usize = protocol::MAX_ON_WIRE;
-/// 多久做一次成员/轨的清理。
-const GC_INTERVAL: Duration = Duration::from_secs(5);
+/// 定期清理尚未被控制面确认的语音轨。
+const GC_INTERVAL: Duration = Duration::from_millis(250);
+/// UDP 可能比成员事件先到，给控制面留一点时间。
+const UNKNOWN_PEER_GRACE_MS: u64 = 1_000;
 /// 控制面心跳间隔。
 const PING_INTERVAL: Duration = Duration::from_secs(10);
-/// 多久没包就认为这个人不在了（且不在成员表里时才回收）。
-const PEER_IDLE_MS: u64 = 60_000;
 /// 电平推送间隔（以 tick 计）。100 Hz / 2 = 20 Hz，与界面刷新率对齐。
 const METERS_EVERY: u64 = 2;
 /// 网络数字推送间隔。
@@ -107,6 +107,87 @@ pub fn now_us() -> u64 {
     u64::try_from(epoch().elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
+/// 等服务器确认的换房请求。
+struct PendingChannelJoin {
+    channel_id: u32,
+    request_id: u64,
+}
+
+/// 同时只发一条换房请求。期间只记用户最后选择的频道。
+#[derive(Default)]
+struct ChannelJoin {
+    pending: Option<PendingChannelJoin>,
+    queued: Option<u32>,
+}
+
+impl ChannelJoin {
+    fn request(&mut self, target: u32, current: u32) -> Option<u32> {
+        if let Some(pending) = &self.pending {
+            self.queued = (target != pending.channel_id).then_some(target);
+            None
+        } else {
+            (target != current).then_some(target)
+        }
+    }
+
+    fn finish(&mut self, current: u32, actions: &[ClientAction]) -> bool {
+        let Some(pending) = &self.pending else {
+            return false;
+        };
+        let answered = actions.iter().any(|action| match action {
+            ClientAction::JoinConfirmed {
+                request_id,
+                channel_id,
+            } => *request_id == pending.request_id && *channel_id == pending.channel_id,
+            ClientAction::ServerError {
+                request_id,
+                fatal: false,
+                ..
+            } => *request_id == pending.request_id,
+            _ => false,
+        });
+        // 旧服务器没有显式确认，仍可用最终的频道镜像判定加入成功。
+        if current != pending.channel_id && !answered {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PeerMembership {
+    Confirmed,
+    AwaitingRoster(u64),
+}
+
+impl PeerMembership {
+    fn retain(&mut self, in_room: Option<bool>, now: u64) -> bool {
+        match in_room {
+            Some(true) => {
+                *self = Self::Confirmed;
+                true
+            }
+            Some(false) => false,
+            None => matches!(*self, Self::AwaitingRoster(since)
+                if now.saturating_sub(since) < UNKNOWN_PEER_GRACE_MS),
+        }
+    }
+}
+
+/// `None` 表示 UDP 可能先于对方的成员事件到达。
+fn sender_in_room(roster: &Roster, sender_id: u32) -> Option<bool> {
+    let channel = roster.my_channel();
+    if channel == 0 {
+        return Some(false);
+    }
+    roster
+        .members()
+        .values()
+        .find(|member| member.sender_id == sender_id)
+        .map(|member| member.channel_id == channel)
+}
+
 /// 一个正在说话（或说过话）的对方。
 struct Peer {
     slot: u8,
@@ -117,7 +198,7 @@ struct Peer {
     /// 这一路在混音器里的电平读数（没有扬声器时为 `None`）。
     meter: Option<LevelMeter>,
     packets: u64,
-    last_ms: u64,
+    membership: PeerMembership,
 }
 
 /// 本机对某个人的设置。**不进服务器**，只作用在本地混音器上。
@@ -375,11 +456,12 @@ pub struct App<'a> {
     gate_quiet: u32,
     /// 上行处理链的算法延迟（毫秒）。
     chain_ms: f32,
-    /// 等服务器确认的频道（`None` 表示没有正在进行的切换）。
-    pending_join: Option<u32>,
+    channel_join: ChannelJoin,
     /// 外壳要求断开。
     quit: bool,
     peers: BTreeMap<u32, Peer>,
+    /// 混音命令队列满时先保留对应槽，下一 tick 重试清理。
+    pending_track_removals: [bool; PEER_SLOTS],
     /// sender_id → 最后一次听到他语音的时刻（毫秒）。
     last_voice: BTreeMap<u32, u64>,
     frames_in: u64,
@@ -685,9 +767,10 @@ async fn run_inner(cfg: Config, host: Option<&dyn Host>) -> Result<Summary, Stri
         preroll_limit,
         gate_quiet: 0,
         chain_ms,
-        pending_join: None,
+        channel_join: ChannelJoin::default(),
         quit: false,
         peers: BTreeMap::new(),
+        pending_track_removals: [false; PEER_SLOTS],
         last_voice: BTreeMap::new(),
         frames_in: 0,
         bytes_in: 0,
@@ -800,6 +883,7 @@ impl<'a> App<'a> {
             self.max_late_ms = self.max_late_ms.max(gap_ms);
         }
         self.on_stream_events();
+        self.retry_track_removals();
         // 指令先执行：静音要在这一 tick 的发包上就生效，不能等到下一个 10 ms。
         self.drain_commands(writer).await?;
         self.send_voice(udp);
@@ -824,7 +908,7 @@ impl<'a> App<'a> {
         }
         if self.last_gc.elapsed() >= GC_INTERVAL {
             self.last_gc = Instant::now();
-            self.collect_peers();
+            self.collect_peers(false);
         }
         if let Some(interval) = self.cfg.stats_interval
             && self.last_stats.elapsed() >= interval
@@ -971,15 +1055,18 @@ impl<'a> App<'a> {
         bytes: &[u8],
         writer: &mut WriteHalf<TlsStream<TcpStream>>,
     ) -> Result<(), String> {
+        let previous_channel = self.client.roster().my_channel();
         let actions = self
             .client
             .on_bytes(bytes)
             .map_err(|e| format!("控制面分帧失败：{e}"))?;
+        let current = self.client.roster().my_channel();
         // 成员/频道有任何变化都重推一次状态（`Client` 已经更新过镜像了）。
         if actions
             .iter()
             .any(|action| matches!(action, ClientAction::RosterChanged))
         {
+            self.collect_peers(current != previous_channel);
             self.dirty = true;
         }
         // 账号列表是**一次性**的答复，不进镜像：直接推给外壳，`write_actions` 不再管它。
@@ -1011,15 +1098,44 @@ impl<'a> App<'a> {
                 host.notice(message);
             }
         }
-        // 服务器确认了换频道：`ChannelSync` 里带着我的新 channel_id。
-        if let Some(channel_id) = self.pending_join
-            && self.client.roster().my_channel() == channel_id
-        {
-            self.pending_join = None;
-            self.phase = Phase::InChannel;
+        let finished = self.channel_join.finish(current, &actions);
+        write_actions(writer, actions).await?;
+        if finished {
+            self.phase = if current == 0 {
+                Phase::Connected
+            } else {
+                Phase::InChannel
+            };
             self.dirty = true;
+            if let Some(channel_id) = self.channel_join.queued.take() {
+                self.request_channel_join(channel_id, writer).await?;
+            }
         }
-        write_actions(writer, actions).await
+        Ok(())
+    }
+
+    async fn request_channel_join(
+        &mut self,
+        target: u32,
+        writer: &mut WriteHalf<TlsStream<TcpStream>>,
+    ) -> Result<(), String> {
+        let Some(channel_id) = self
+            .channel_join
+            .request(target, self.client.roster().my_channel())
+        else {
+            return Ok(());
+        };
+        let action = self.client.join_channel(channel_id);
+        let ClientAction::Send(message) = &action else {
+            unreachable!("JoinChannel 总会生成一条控制面请求");
+        };
+        self.channel_join.pending = Some(PendingChannelJoin {
+            channel_id,
+            request_id: message.request_id,
+        });
+        self.phase = Phase::Joining;
+        self.dirty = true;
+        write_actions(writer, vec![action]).await
     }
 
     /// 一个入站语音包。
@@ -1033,7 +1149,6 @@ impl<'a> App<'a> {
                 payload,
             }) => {
                 self.frames_in += 1;
-                self.last_voice.insert(sender_id, now_ms());
                 let packet = IncomingPacket::new(sender_id, seq as u16, timestamp, payload);
                 self.route(sender_id, packet);
             }
@@ -1068,8 +1183,19 @@ impl<'a> App<'a> {
     /// 把包投给这个说话人的接收路径（第一次见他就建一条）。
     fn route(&mut self, sender_id: u32, packet: IncomingPacket) {
         if !self.peers.contains_key(&sender_id) {
-            let used: Vec<u8> = self.peers.values().map(|peer| peer.slot).collect();
-            let Some(slot) = (0..PEER_SLOTS as u8).find(|slot| !used.contains(slot)) else {
+            let now = now_ms();
+            let membership = match sender_in_room(self.client.roster(), sender_id) {
+                Some(false) => return,
+                Some(true) => PeerMembership::Confirmed,
+                None => PeerMembership::AwaitingRoster(now),
+            };
+            let Some(slot) = (0..PEER_SLOTS).find(|&slot| {
+                !self.pending_track_removals[slot]
+                    && self
+                        .peers
+                        .values()
+                        .all(|peer| usize::from(peer.slot) != slot)
+            }) else {
                 return;
             };
             let Ok((tx, mut path, pcm)) = ReceivePath::new(sender_id, PACKET_RING, PCM_FRAMES)
@@ -1089,11 +1215,7 @@ impl<'a> App<'a> {
             let drain = match &self.playout {
                 Some(playout) => {
                     let (source, handle) = crate::audio::MeteredSource::new(pcm);
-                    if playout
-                        .mix()
-                        .add_track(usize::from(slot), Box::new(source))
-                        .is_err()
-                    {
+                    if playout.mix().add_track(slot, Box::new(source)).is_err() {
                         return;
                     }
                     meter = Some(handle);
@@ -1104,13 +1226,13 @@ impl<'a> App<'a> {
             self.peers.insert(
                 sender_id,
                 Peer {
-                    slot,
+                    slot: slot as u8,
                     tx,
                     path,
                     drain,
                     meter,
                     packets: 0,
-                    last_ms: now_ms(),
+                    membership,
                 },
             );
             // 新挂上来的这一路要立刻吃一遍本机设置（音量/静音/闭听），
@@ -1121,33 +1243,53 @@ impl<'a> App<'a> {
             if peer.tx.send(packet) {
                 peer.packets += 1;
             }
-            peer.last_ms = now_ms();
+            self.last_voice.insert(sender_id, now_ms());
         }
     }
 
-    /// 回收已经不存在的说话人（成员表里没有、且很久没包）。
-    fn collect_peers(&mut self) {
+    /// 清理已离开本频道的轨，换房时清空上一间的接收路径。
+    fn collect_peers(&mut self, changed_room: bool) {
         let now = now_ms();
-        let stale: Vec<u32> = {
-            let roster = self.client.roster();
-            self.peers
-                .iter()
-                .filter(|(sender_id, peer)| {
-                    roster.name_of_sender(**sender_id).is_none()
-                        && now.saturating_sub(peer.last_ms) > PEER_IDLE_MS
-                })
-                .map(|(sender_id, _)| *sender_id)
-                .collect()
-        };
+        let roster = self.client.roster();
+        let mut stale = Vec::new();
+        let mut recognized = false;
+        for (&sender_id, peer) in &mut self.peers {
+            let in_room = sender_in_room(roster, sender_id);
+            let was_unconfirmed = matches!(peer.membership, PeerMembership::AwaitingRoster(_));
+            if changed_room || !peer.membership.retain(in_room, now) {
+                stale.push(sender_id);
+            } else if was_unconfirmed && in_room == Some(true) {
+                recognized = true;
+            }
+        }
         for sender_id in stale {
+            self.last_voice.remove(&sender_id);
             if let Some(peer) = self.peers.remove(&sender_id)
                 && let Some(playout) = &self.playout
             {
-                let _ = playout.mix().remove_track(usize::from(peer.slot));
+                let slot = usize::from(peer.slot);
+                self.pending_track_removals[slot] = playout.mix().remove_track(slot).is_err();
             }
         }
-        let cutoff = now.saturating_sub(500);
-        self.last_voice.retain(|_, at| *at >= cutoff);
+        if changed_room {
+            self.last_voice.clear();
+        } else {
+            self.last_voice
+                .retain(|_, at| now.saturating_sub(*at) <= SPEAKING_WINDOW_MS);
+        }
+        if recognized {
+            self.sync_mixer();
+        }
+    }
+
+    fn retry_track_removals(&mut self) {
+        if let Some(playout) = &self.playout {
+            for (slot, pending) in self.pending_track_removals.iter_mut().enumerate() {
+                if *pending && playout.mix().remove_track(slot).is_ok() {
+                    *pending = false;
+                }
+            }
+        }
     }
 
     /// 音频流事件：xrun 只计数，Fatal 大声报出来（v1 不自动重建流，见文档「已知缺口」）。
@@ -1233,11 +1375,7 @@ impl<'a> App<'a> {
                     self.dirty = true;
                 }
                 Command::JoinChannel(channel_id) => {
-                    let action = self.client.join_channel(channel_id);
-                    write_actions(writer, vec![action]).await?;
-                    self.pending_join = Some(channel_id);
-                    self.phase = Phase::Joining;
-                    self.dirty = true;
+                    self.request_channel_join(channel_id, writer).await?;
                 }
                 Command::MoveUser {
                     user_id,
@@ -1841,6 +1979,7 @@ where
                 code,
                 message,
                 fatal,
+                ..
             } => {
                 eprintln!("服务器错误 {code}：{message}");
                 if fatal {
@@ -1849,7 +1988,7 @@ where
             }
             ClientAction::Closed => return Err("服务器关闭了会话".to_owned()),
             // 成员/频道变化：`Client` 自己已经更新过镜像，这里没有副作用要做。
-            ClientAction::RosterChanged => {}
+            ClientAction::RosterChanged | ClientAction::JoinConfirmed { .. } => {}
             // 账号列表：`on_control` 已经推给外壳了，这一层只管 TLS。
             ClientAction::UserList(_) => {}
             // 绑定由 `run` 显式做（它要发 UDP，而这里只碰 TLS）。
@@ -1943,6 +2082,7 @@ where
                     code,
                     message,
                     fatal,
+                    ..
                 } => {
                     eprintln!("服务器错误 {code}：{message}");
                     if fatal {
@@ -1951,6 +2091,7 @@ where
                 }
                 ClientAction::Closed => return Err("服务器关闭了会话".to_owned()),
                 ClientAction::RosterChanged
+                | ClientAction::JoinConfirmed { .. }
                 | ClientAction::BindVoice { .. }
                 | ClientAction::UserList(_) => {}
             }
@@ -2056,6 +2197,134 @@ mod tests {
         assert_eq!(percentile(&samples, 0.5), Some(30));
         assert_eq!(percentile(&samples, 1.0), Some(50));
         assert_eq!(percentile(&samples, 0.0), Some(10));
+    }
+
+    #[test]
+    fn clicking_back_during_a_join_waits_for_the_first_confirmation() {
+        let mut join = ChannelJoin::default();
+        assert_eq!(join.request(1, 1), None, "已在目标频道，无需发请求");
+        assert_eq!(join.request(2, 1), Some(2));
+        join.pending = Some(PendingChannelJoin {
+            channel_id: 2,
+            request_id: 3,
+        });
+        assert_eq!(join.request(1, 1), None, "先等服务器确认是否去了 2");
+        assert!(!join.finish(1, &[]));
+        assert!(join.finish(2, &[ClientAction::RosterChanged]));
+        let target = join.queued.take().expect("记住回 1 的意图");
+        assert_eq!(join.request(target, 2), Some(1));
+    }
+
+    #[test]
+    fn only_the_pending_join_error_stops_waiting() {
+        let mut join = ChannelJoin {
+            pending: Some(PendingChannelJoin {
+                channel_id: 2,
+                request_id: 3,
+            }),
+            queued: None,
+        };
+        assert_eq!(join.request(1, 1), None);
+        let mut client = Client::new();
+        for (request_id, rejected) in [(4, false), (3, true)] {
+            let error = ControlMessage {
+                protocol: protocol::PROTOCOL_VERSION,
+                request_id,
+                kind: Some(Kind::Error(protocol::control::proto::Error {
+                    code: protocol::control::proto::ErrorCode::ChannelFull as u32,
+                    message: "频道已满".to_owned(),
+                    fatal: false,
+                })),
+            };
+            assert_eq!(join.finish(1, &client.on_message(error)), rejected);
+        }
+        let target = join.queued.take().expect("记住回 1 的意图");
+        assert_eq!(join.request(target, 1), None, "失败后仍在 1，不必回去");
+    }
+
+    #[test]
+    fn choosing_the_in_flight_target_again_discards_the_queued_channel() {
+        let mut join = ChannelJoin {
+            pending: Some(PendingChannelJoin {
+                channel_id: 2,
+                request_id: 3,
+            }),
+            queued: None,
+        };
+        assert_eq!(join.request(1, 1), None);
+        assert_eq!(join.request(2, 1), None);
+        assert!(join.finish(2, &[ClientAction::RosterChanged]));
+        assert!(join.queued.is_none());
+    }
+
+    fn authenticate_test_client(client: &mut Client) {
+        client.on_message(ControlMessage {
+            protocol: protocol::PROTOCOL_VERSION,
+            request_id: 1,
+            kind: Some(Kind::AuthResult(protocol::control::proto::AuthResult {
+                ok: true,
+                user_id: 7,
+                ..Default::default()
+            })),
+        });
+    }
+
+    fn joined(request_id: u64, user_id: u32, channel_id: u32) -> ControlMessage {
+        ControlMessage {
+            protocol: protocol::PROTOCOL_VERSION,
+            request_id,
+            kind: Some(Kind::UserJoined(protocol::control::proto::UserJoined {
+                user: Some(protocol::control::proto::UserState {
+                    user_id,
+                    sender_id: user_id + 100,
+                    channel_id,
+                    ..Default::default()
+                }),
+            })),
+        }
+    }
+
+    #[test]
+    fn join_confirmation_survives_a_later_move_in_the_same_read() {
+        let mut client = Client::new();
+        authenticate_test_client(&mut client);
+        client.on_message(joined(0, 7, 1));
+        let mut join = ChannelJoin {
+            pending: Some(PendingChannelJoin {
+                channel_id: 2,
+                request_id: 3,
+            }),
+            queued: None,
+        };
+        let unrelated = client.on_message(joined(3, 8, 2));
+        assert!(!join.finish(client.roster().my_channel(), &unrelated));
+
+        let mut chunk = Vec::new();
+        encode_frame(&joined(3, 7, 2), &mut chunk).unwrap();
+        encode_frame(&joined(0, 7, 4), &mut chunk).unwrap();
+        let actions = client.on_bytes(&chunk).unwrap();
+        assert_eq!(client.roster().my_channel(), 4);
+        assert!(join.finish(client.roster().my_channel(), &actions));
+    }
+
+    #[test]
+    fn audio_peers_expire_when_the_roster_moves_them_or_the_grace_ends() {
+        let mut client = Client::new();
+        authenticate_test_client(&mut client);
+        client.on_message(joined(0, 7, 1));
+        let sender = 108;
+        let mut recognized = PeerMembership::AwaitingRoster(0);
+        assert!(recognized.retain(sender_in_room(client.roster(), sender), 10));
+
+        client.on_message(joined(0, 8, 1));
+        assert!(recognized.retain(sender_in_room(client.roster(), sender), 20));
+        client.on_message(joined(0, 8, 2));
+        assert_eq!(sender_in_room(client.roster(), sender), Some(false));
+        assert!(!recognized.retain(sender_in_room(client.roster(), sender), 30));
+        assert!(!recognized.retain(None, 40), "掉线后直接回收已知成员");
+
+        let mut unknown = PeerMembership::AwaitingRoster(0);
+        assert!(!unknown.retain(None, UNKNOWN_PEER_GRACE_MS));
     }
 
     #[test]
