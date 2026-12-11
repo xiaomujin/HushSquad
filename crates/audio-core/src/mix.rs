@@ -1,12 +1,12 @@
 //! 混音（P4-5）：多路 PCM → 一路输出，带**按人音量 / 静音 / 独听**。
 //!
-//! # 为什么混音必须在音频线程上、而且零分配
+//! # 混音回调的实时约束
 //!
 //! 每路的抖动缓冲各自解出 PCM（P4-2），混音是最后一公里。它跑在音频回调里，所以：
 //!
-//! - 轨数上限是**编译期常数** [`MAX_TRACKS`]，槽位是定长数组，不扩容；
-//! - 增删轨和主音量走有界无锁环；每轨的音量、静音和独听使用独立的原子快照；
-//! - 音频侧只消费指令和读取快照，不加锁、不申请内存。
+//! - 轨数上限是**编译期常数** [`MAX_TRACKS`]，槽位是定长数组；
+//! - 增删轨和主音量走有界无锁环。每轨的音量、静音和独听使用独立的原子快照；
+//! - 回调通过另一条有界无锁环把旧音轨交回控制线程释放。回收环满时保留当前指令，下帧按原顺序重试。
 //!
 //! # 增益变化必须是渐变的
 //!
@@ -55,6 +55,9 @@ pub const MAX_GAIN_DB: f32 = 12.0;
 
 /// 指令环容量。控制指令很少（点一下一条），64 足够，满了就明确报错。
 const COMMAND_CAPACITY: usize = 64;
+
+/// 控制线程两次回收之间可保留的旧音轨数。
+const RETIRED_CAPACITY: usize = COMMAND_CAPACITY;
 
 /// 一帧里最多处理多少条指令。防止某帧指令堆积把回调撑爆。
 const MAX_COMMANDS_PER_FRAME: usize = 64;
@@ -125,8 +128,7 @@ impl TrackControl {
 
 // 音源和初始设置一同入队。Box 和设置句柄都在控制侧分配。
 enum MixCommand {
-    Add { slot: u8, track: Track },
-    Remove { slot: u8 },
+    SetTrack { slot: u8, track: Option<Track> },
     SetMaster { db: f32 },
 }
 
@@ -203,6 +205,8 @@ fn db_to_linear(db: f32) -> f32 {
 pub struct Mixer {
     slots: [Option<Track>; MAX_TRACKS],
     commands: rtrb::Consumer<MixCommand>,
+    retired: rtrb::Producer<Track>,
+    deferred: Option<MixCommand>,
     master_db: f32,
     master_gain: f32,
     deafened: Arc<AtomicBool>,
@@ -213,17 +217,21 @@ impl Mixer {
     #[must_use]
     pub fn new() -> (Self, MixControl) {
         let (producer, consumer) = rtrb::RingBuffer::new(COMMAND_CAPACITY);
+        let (retired, retirements) = rtrb::RingBuffer::new(RETIRED_CAPACITY);
         let deafened = Arc::new(AtomicBool::new(false));
         (
             Self {
                 slots: std::array::from_fn(|_| None),
                 commands: consumer,
+                retired,
+                deferred: None,
                 master_db: 0.0,
                 master_gain: 1.0,
                 deafened: Arc::clone(&deafened),
             },
             MixControl {
                 producer: Arc::new(Mutex::new(producer)),
+                retirements: Arc::new(Mutex::new(retirements)),
                 deafened,
             },
         )
@@ -310,19 +318,21 @@ impl Mixer {
 
     fn apply_commands(&mut self) {
         for _ in 0..MAX_COMMANDS_PER_FRAME {
-            let Ok(command) = self.commands.pop() else {
+            let Some(command) = self.deferred.take().or_else(|| self.commands.pop().ok()) else {
                 return;
             };
             match command {
-                MixCommand::Add { slot, track } => {
-                    if let Some(target) = self.slots.get_mut(usize::from(slot)) {
-                        *target = Some(track);
+                MixCommand::SetTrack { slot, track } => {
+                    // 入队时已用 slot_of 校验槽位。
+                    let target = &mut self.slots[usize::from(slot)];
+                    if let Some(previous) = target.take()
+                        && let Err(rtrb::PushError::Full(previous)) = self.retired.push(previous)
+                    {
+                        *target = Some(previous);
+                        self.deferred = Some(MixCommand::SetTrack { slot, track });
+                        return;
                     }
-                }
-                MixCommand::Remove { slot } => {
-                    if let Some(target) = self.slots.get_mut(usize::from(slot)) {
-                        *target = None;
-                    }
+                    *target = track;
                 }
                 MixCommand::SetMaster { db } => {
                     self.master_db = db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
@@ -333,8 +343,7 @@ impl Mixer {
 
     /// 某轨当前是否挂了音源。
     ///
-    /// 这是**音频线程侧**的状态：控制侧的指令要等下一次 [`Mixer::mix`] 才生效（最多 10 ms）。
-    /// 别拿它当「指令已经执行」的凭据。
+    /// 这是音频侧状态。指令在 [`Mixer::mix`] 处理，回收环满时会延后。
     #[must_use]
     pub fn has_track(&self, slot: usize) -> bool {
         self.slots.get(slot).is_some_and(Option::is_some)
@@ -345,10 +354,27 @@ impl Mixer {
 #[derive(Clone)]
 pub struct MixControl {
     producer: Arc<Mutex<rtrb::Producer<MixCommand>>>,
+    retirements: Arc<Mutex<rtrb::Consumer<Track>>>,
     deafened: Arc<AtomicBool>,
 }
 
 impl MixControl {
+    /// 由控制线程定期调用，释放已移除或替换的音轨，返回本次回收数。
+    pub fn reclaim_retired(&self) -> usize {
+        for count in 0..RETIRED_CAPACITY {
+            let retired = self
+                .retirements
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop();
+            let Ok(track) = retired else {
+                return count;
+            };
+            // 音源的析构不应在回收锁的临界区内执行。
+            drop(track);
+        }
+        RETIRED_CAPACITY
+    }
     /// 闭听从下一混音帧起覆盖全部轨道，无需等待指令入队。
     pub fn set_deafened(&self, deafened: bool) {
         self.deafened.store(deafened, Ordering::Relaxed);
@@ -372,21 +398,22 @@ impl MixControl {
     ) -> Result<TrackControl, MixError> {
         let slot = slot_of(slot)?;
         let control = TrackControl(Arc::new(AtomicU64::new(settings.pack())));
-        self.push(MixCommand::Add {
+        self.push(MixCommand::SetTrack {
             slot,
-            track: Track {
+            track: Some(Track {
                 source,
                 control: control.clone(),
                 gain: None,
-            },
+            }),
         })?;
         Ok(control)
     }
 
     /// 清空某槽位。
     pub fn remove_track(&self, slot: usize) -> Result<(), MixError> {
-        self.push(MixCommand::Remove {
+        self.push(MixCommand::SetTrack {
             slot: slot_of(slot)?,
+            track: None,
         })
     }
 
@@ -605,6 +632,31 @@ mod tests {
         let mut frame = [0.0; FRAME_SAMPLES];
         mixer.mix(&mut frame);
         assert!(frame.iter().all(|x| *x == 0.0), "静音 + 独听应当仍是静音");
+    }
+
+    #[test]
+    fn a_full_retirement_ring_defers_track_commands_in_order() {
+        let (mut mixer, control) = mixer();
+        let mut frame = [0.0; FRAME_SAMPLES];
+        control.add_track(0, FakeSource::dc(0.25, 4)).unwrap();
+        mixer.mix(&mut frame);
+        for _ in 0..RETIRED_CAPACITY {
+            control.add_track(0, FakeSource::dc(0.25, 4)).unwrap();
+            mixer.mix(&mut frame);
+        }
+
+        control.remove_track(0).unwrap();
+        control.add_track(0, FakeSource::dc(0.5, 4)).unwrap();
+        for _ in 0..2 {
+            mixer.mix(&mut frame);
+            assert_eq!(frame, [0.25; FRAME_SAMPLES]);
+        }
+
+        assert_eq!(control.reclaim_retired(), RETIRED_CAPACITY);
+        mixer.mix(&mut frame);
+        assert_eq!(frame, [0.5; FRAME_SAMPLES]);
+        assert_eq!(control.reclaim_retired(), 1);
+        assert_eq!(control.reclaim_retired(), 0);
     }
 
     #[test]

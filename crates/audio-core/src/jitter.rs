@@ -135,8 +135,8 @@ pub struct JitterStats {
 /// 单个发送方的抖动缓冲。
 pub struct JitterBuffer {
     neteq: NetEq,
-    /// 上一个被接受的包的时间戳，用来做跳变检查。
-    last_timestamp: Option<u32>,
+    /// 最新的线上时间戳及其在 NetEQ 时间轴上的对应点。
+    timestamp_anchor: Option<(u32, u32)>,
 }
 
 impl JitterBuffer {
@@ -154,7 +154,7 @@ impl JitterBuffer {
         neteq.register_decoder(PAYLOAD_TYPE, Box::new(OpusDecoderAdapter::new()?));
         Ok(Self {
             neteq,
-            last_timestamp: None,
+            timestamp_anchor: None,
         })
     }
 
@@ -166,17 +166,32 @@ impl JitterBuffer {
     ///
     /// 时间戳按 48 kHz 样本计，每帧推进 [`FRAME_SAMPLES`]；乱序由 NetEQ 自己按序号重排。
     pub fn push(&mut self, seq: u16, timestamp: u32, payload: &[u8]) -> Result<(), NetEqError> {
-        if let Some(last) = self.last_timestamp {
-            // 有符号距离：前跳为正、回跳（乱序/迟到）为负。
-            let jump = timestamp.wrapping_sub(last) as i32;
+        let internal_timestamp = if let Some((latest, local)) = self.timestamp_anchor {
+            let jump = timestamp.wrapping_sub(latest) as i32;
             if jump.unsigned_abs() > MAX_TIMESTAMP_JUMP {
                 return Err(NetEqError::InvalidTimestamp);
             }
-        }
-        let header = RtpHeader::new(seq, timestamp, SSRC, PAYLOAD_TYPE, false);
+            // NetEQ 0.9 排序直接比较 u32。把线上回绕转换为本地的连续区间。
+            let adjusted = local.wrapping_add_signed(jump);
+            if adjusted > u32::MAX - MAX_TIMESTAMP_JUMP {
+                self.neteq.flush();
+                self.timestamp_anchor = None;
+                MAX_TIMESTAMP_JUMP
+            } else {
+                adjusted
+            }
+        } else {
+            MAX_TIMESTAMP_JUMP
+        };
+        let header = RtpHeader::new(seq, internal_timestamp, SSRC, PAYLOAD_TYPE, false);
         let packet = AudioPacket::new(header, payload.to_vec(), SAMPLE_RATE, 1, FRAME_MS);
         self.neteq.insert_packet(packet)?;
-        self.last_timestamp = Some(timestamp);
+        if self
+            .timestamp_anchor
+            .is_none_or(|(_, local)| internal_timestamp > local)
+        {
+            self.timestamp_anchor = Some((timestamp, internal_timestamp));
+        }
         Ok(())
     }
 
@@ -324,6 +339,29 @@ mod tests {
         buffer
             .push(2, 100_000, &packet[..len])
             .expect("小幅回退（乱序）应当被接受");
+    }
+
+    #[test]
+    fn wire_timestamp_wrap_preserves_buffer_order() {
+        let mut buffer = JitterBuffer::new().unwrap();
+        let mut codec = OpusCodec::with_defaults().unwrap();
+        let mut packet = [0_u8; MAX_PACKET_BYTES];
+        let len = codec.encode(&tone(0), &mut packet);
+        let start = u32::MAX - 700;
+        for index in [0_u16, 2, 1, 3] {
+            buffer
+                .push(
+                    65_534_u16.wrapping_add(index),
+                    start.wrapping_add(u32::from(index) * FRAME_SAMPLES as u32),
+                    &packet[..len],
+                )
+                .unwrap();
+        }
+        assert_eq!(buffer.stats().packets_queued, 4);
+        assert_eq!(buffer.buffered_ms(), 40);
+        for _ in 0..4 {
+            buffer.pull().unwrap();
+        }
     }
 
     #[test]

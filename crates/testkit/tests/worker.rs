@@ -12,23 +12,23 @@ use audio_core::stages::Dfn3;
 use audio_core::{FRAME_SAMPLES, Frame, Stage, WorkerStage};
 
 use testkit::alloc;
-use testkit::{baseline, wav};
+use testkit::synth;
 
 const FRAMES: usize = 300;
 const DEPTH: usize = 2;
 
 #[test]
 fn dfn3_on_a_worker_keeps_the_audio_side_clean_and_keeps_up() {
-    let path = baseline::default_root().join("clean_48k_mono.wav");
-    let samples = wav::read_mono_f32(&path).expect("读素材失败");
-    let take = (FRAMES * FRAME_SAMPLES).min(samples.len());
-    let frames = take / FRAME_SAMPLES;
-    let input: Vec<Frame> = samples[..take].as_chunks::<FRAME_SAMPLES>().0.to_vec();
+    let samples = synth::fixture("clean").expect("缺少 clean 素材");
+    let frames = FRAMES;
+    let input = samples[..frames * FRAME_SAMPLES]
+        .as_chunks::<FRAME_SAMPLES>()
+        .0;
 
     // 参考：同一个环节、同一串输入，直接跑（不进队列）。
     let mut direct = Dfn3::new();
     let mut expected: Vec<Frame> = Vec::with_capacity(frames);
-    for chunk in &input {
+    for chunk in input {
         let mut frame = *chunk;
         direct.process(&mut frame);
         expected.push(frame);

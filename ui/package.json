@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "node --experimental-strip-types --test tests/channel-request.test.mjs",
     "preview": "vite preview"
   },
   "devDependencies": {

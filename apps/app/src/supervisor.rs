@@ -12,7 +12,7 @@
 //!
 //! # 什么时候重连，什么时候不
 //!
-//! 判据只有一条：**这条会话曾经进过频道吗**（[`Watcher::reached_channel`]）。
+//! 判据只有一条：**这条会话曾经进过频道吗**（[`Watcher::reached_session`]）。
 //!
 //! - 进过 → 是掉线，重连（退避 0.5/1/2/4/8/16 秒，最多 10 次）；
 //! - 没进过 → 是连不上：密码错、证书变了、地址不通。重试十次只是把同一个错误重复
@@ -21,11 +21,10 @@
 //! # 用户随时能打断
 //!
 //! 「断开」把 `stopping` 置上，监督线程下一次轮询就退出；「立即重试」把 `retry_now`
-//! 置上，正在退避的那一觉会立刻醒。**新会话一开就把代次加一**，旧监督线程看到代次
-//! 变了就自己退场——否则用户手动重连之后会有两条线程抢着起会话。
+//! 置上，正在退避的那一觉会立刻醒。每次手动连接有自己的标志，旧监督线程无法改动新会话。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,13 +51,13 @@ pub fn watch(
     cfg: Config,
     events: Channel<Event>,
     first: Arc<Watcher>,
-    generation: u64,
+    signals: Arc<Signals>,
     app: tauri::AppHandle,
     local: SharedLocalSettings,
 ) {
     let _ = thread::Builder::new()
         .name("hushsquad-reconnect".to_owned())
-        .spawn(move || run(state, cfg, events, first, generation, app, local));
+        .spawn(move || run(state, cfg, events, first, signals, app, local));
 }
 
 fn run(
@@ -66,7 +65,7 @@ fn run(
     cfg: Config,
     events: Channel<Event>,
     mut watcher: Arc<Watcher>,
-    generation: u64,
+    signals: Arc<Signals>,
     app: tauri::AppHandle,
     local: SharedLocalSettings,
 ) {
@@ -74,30 +73,30 @@ fn run(
     // 「这条会话链上有没有**成功过**」。只有成功过才值得重连：一次都没进过频道，
     // 说明是密码错、证书变了、地址不通——重试十次只是把同一个错误重复十遍。
     // 注意它必须是**跨尝试**的：重连的第一次尝试失败之后，`watcher` 已经换成新会话的
-    // 那个了，它的 `reached_channel()` 当然是 false，拿它判断会让监督线程在第一次
+    // 那个了，它的 `reached_session()` 当然是 false，拿它判断会让监督线程在第一次
     // 重连失败时就悄悄退场（这个坑真踩过，症状是「界面停在连接页，服务器起来也不回来」）。
     let mut ever_reached = false;
     let mut last_channel = None;
     loop {
         // ---- 1. 等这条会话结束 ----
         while !watcher.is_finished() {
-            if stale(&state, generation) {
+            if signals.stopping() {
                 return;
             }
             thread::sleep(POLL);
         }
-        if stale(&state, generation) || state.is_stopping() {
+        if signals.stopping() {
             return;
         }
         if let Some(error) = watcher.terminal_error() {
-            state.signals.set_suppress_errors(false);
+            signals.set_suppress_errors(false);
             let _ = events.send(Event::Phase {
                 phase: Phase::Error,
                 error: Some(error),
             });
             return;
         }
-        ever_reached |= watcher.reached_channel();
+        ever_reached |= watcher.reached_session();
         last_channel = watcher.channel().or(last_channel);
         if !ever_reached {
             return;
@@ -105,7 +104,7 @@ fn run(
 
         // ---- 2. 退避 ----
         if attempt >= MAX_ATTEMPTS {
-            state.signals.set_suppress_errors(false);
+            signals.set_suppress_errors(false);
             let _ = events.send(Event::Phase {
                 phase: Phase::Error,
                 error: Some(format!(
@@ -118,13 +117,13 @@ fn run(
         attempt += 1;
         // 重连期间**压掉会话自己推的 error**：每一次尝试失败都会推一条，界面收到就会
         // 掉回连接页——而用户要的是「在房间里等它自己接上」。
-        state.signals.set_suppress_errors(true);
+        signals.set_suppress_errors(true);
         let _ = events.send(Event::Phase {
             phase: Phase::Reconnecting,
             error: None,
         });
-        if !sleep_interruptible(&state, generation, delay) {
-            state.signals.set_suppress_errors(false);
+        if !sleep_interruptible(&signals, delay) {
+            signals.set_suppress_errors(false);
             return;
         }
 
@@ -135,62 +134,57 @@ fn run(
         if let Some(channel) = last_channel {
             next.channel = channel.to_string();
         }
-        let Some(next_watcher) = state.restart_session(
+        watcher = match state.restart_session(
             next,
             events.clone(),
             app.clone(),
-            generation,
+            &signals,
             Arc::clone(&local),
-        ) else {
-            return;
-        };
-        watcher = next_watcher;
-
-        // ---- 4. 等它进频道；进了就把次数清零（下一次掉线重新从 0.5 秒开始）----
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !watcher.is_finished() && !watcher.reached_channel() {
-            if stale(&state, generation) || state.is_stopping() {
-                state.signals.set_suppress_errors(false);
+        ) {
+            Ok(Some(next_watcher)) => next_watcher,
+            Ok(None) => return,
+            Err(error) => {
+                let _ = events.send(Event::Phase {
+                    phase: Phase::Error,
+                    error: Some(error),
+                });
                 return;
             }
-            if Instant::now() >= deadline {
-                break;
+        };
+
+        // ---- 4. 等它进频道；进了就把次数清零（下一次掉线重新从 0.5 秒开始）----
+        while !watcher.is_finished() && !watcher.reached_session() {
+            if signals.stopping() {
+                return;
             }
             thread::sleep(POLL);
         }
-        if watcher.reached_channel() {
+        if watcher.reached_session() {
             attempt = 0;
             ever_reached = true;
-            state.signals.set_suppress_errors(false);
+            signals.set_suppress_errors(false);
         }
     }
 }
 
-/// 代次变了（用户手动连了别的服务器 / 又点了一次连接）：这条监督线程该退场了。
-fn stale(state: &AppState, generation: u64) -> bool {
-    state.generation() != generation
-}
-
-/// 睡一会儿，但用户随时能打断。返回 `false` 表示该退出了。
-fn sleep_interruptible(state: &AppState, generation: u64, total: Duration) -> bool {
+/// 睡到退避期限、收到立即重试或连接取消。
+fn sleep_interruptible(signals: &Signals, total: Duration) -> bool {
     let deadline = Instant::now() + total;
     while Instant::now() < deadline {
-        if stale(state, generation) || state.is_stopping() {
+        if signals.stopping() {
             return false;
         }
-        if state.take_retry_now() {
+        if signals.take_retry_now() {
             return true;
         }
         thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
-    !stale(state, generation) && !state.is_stopping()
+    !signals.stopping()
 }
 
 /// 会话/连接相关的共享标志。放在 `AppState` 里（它已经是 `Clone` 的共享句柄）。
 #[derive(Debug, Default)]
 pub struct Signals {
-    /// 每次「起一条新会话」加一。监督线程靠它判断自己是不是过期了。
-    generation: AtomicU64,
     /// 用户要断开。
     stopping: AtomicBool,
     /// 用户点了「立即重试」：别等了，现在就连。
@@ -200,20 +194,12 @@ pub struct Signals {
 }
 
 impl Signals {
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    pub fn bump(&self) -> u64 {
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
     pub fn stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
 
-    pub fn set_stopping(&self, stopping: bool) {
-        self.stopping.store(stopping, Ordering::Release);
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
     }
 
     pub fn take_retry_now(&self) -> bool {

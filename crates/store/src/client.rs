@@ -6,7 +6,7 @@
 //! |---|---|
 //! | `identity` | 本机设备号（16 字节随机量，匿名登录的凭证） |
 //! | `trust` | 每个服务器主机名对应的证书指纹（首次连接时记住，变了就拒） |
-//! | `server_token` | 每个主机下发的免密 token |
+//! | `account_token` | 按服务器与账号保存的免密 token |
 //! | `settings` | 本机偏好（键值对：按键绑定、说话方式、处理档、视图……） |
 //!
 //! # 为什么设置是「键值对」而不是一堆列
@@ -33,7 +33,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::{StoreError, open_database};
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS identity (
@@ -45,9 +45,13 @@ CREATE TABLE IF NOT EXISTS trust (
     fingerprint BLOB NOT NULL,
     first_seen  INTEGER NOT NULL DEFAULT (unixepoch())
 );
-CREATE TABLE IF NOT EXISTS server_token (
-    host  TEXT PRIMARY KEY,
-    token BLOB NOT NULL
+-- 旧记录没有账号归属，升级后用密码重新获取免密 token。
+DROP TABLE IF EXISTS server_token;
+CREATE TABLE IF NOT EXISTS account_token (
+    host TEXT NOT NULL,
+    username TEXT NOT NULL,
+    token BLOB NOT NULL,
+    PRIMARY KEY (host, username)
 );
 CREATE TABLE IF NOT EXISTS settings (
     k TEXT PRIMARY KEY,
@@ -66,9 +70,10 @@ pub struct ClientStore {
 impl ClientStore {
     /// 打开（必要时新建）。
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        Ok(Self {
-            conn: open_database(path, SCHEMA, VERSION)?,
-        })
+        let conn = open_database(path, SCHEMA, VERSION)?;
+        // 连接取消必须等已开始的本机写入结束，限制 SQLite 锁等待。
+        conn.busy_timeout(std::time::Duration::from_millis(250))?;
+        Ok(Self { conn })
     }
 
     /// 内存库，测试用。
@@ -115,80 +120,73 @@ impl ClientStore {
         Ok(id)
     }
 
-    /// 某个主机记住的证书指纹。
+    /// 某个主机记住的证书指纹，兼容旧库中的地址写法。
     pub fn fingerprint(&self, host: &str) -> Result<Option<[u8; 32]>, StoreError> {
-        let blob: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                "SELECT fingerprint FROM trust WHERE host = ?1",
-                params![host],
-                |row| row.get(0),
-            )
-            .optional()?;
-        blob.map(|bytes| {
-            <[u8; 32]>::try_from(bytes.as_slice())
-                .map_err(|_| StoreError::Schema("证书指纹长度错误".to_owned()))
-        })
-        .transpose()
+        read_fingerprint(&self.conn, &address_key(host)?)
     }
 
-    /// 首次使用时保存指纹，返回该主机实际存储的指纹。已有记录只能由用户显式清除。
+    /// 首次使用时保存指纹，返回该主机实际存储的指纹。
     pub fn pin_or_get(&self, host: &str, fingerprint: &[u8; 32]) -> Result<[u8; 32], StoreError> {
-        // 先写再读，在同一事务内序列化不同 SQLite 连接的首次保存。
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO trust (host, fingerprint) VALUES (?1, ?2) \
-             ON CONFLICT(host) DO NOTHING",
-            params![host, fingerprint.as_slice()],
+        let host = address_key(host)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
         )?;
-        let bytes: Vec<u8> = tx.query_row(
-            "SELECT fingerprint FROM trust WHERE host = ?1",
-            params![host],
-            |row| row.get(0),
-        )?;
-        let pinned = <[u8; 32]>::try_from(bytes.as_slice())
-            .map_err(|_| StoreError::Schema("证书指纹长度错误".to_owned()))?;
+        let pinned = match read_fingerprint(&tx, &host)? {
+            Some(pinned) => pinned,
+            None => {
+                tx.execute(
+                    "INSERT INTO trust (host, fingerprint) VALUES (?1, ?2)",
+                    params![host, fingerprint.as_slice()],
+                )?;
+                *fingerprint
+            }
+        };
         tx.commit()?;
         Ok(pinned)
     }
 
-    /// 某个主机下发给我的设备 token（密码登录成功后服务器给的，下次免密用）。
-    pub fn server_token(&self, host: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        let blob: Option<Vec<u8>> = self
+    /// 读取指定服务器和账号的免密 token。用户名按服务器的精确匹配口径保存。
+    pub fn server_token(&self, host: &str, username: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
             .conn
             .query_row(
-                "SELECT token FROM server_token WHERE host = ?1",
-                params![host],
+                "SELECT token FROM account_token WHERE host = ?1 AND username = ?2",
+                params![address_key(host)?, username],
                 |row| row.get(0),
             )
-            .optional()?;
-        Ok(blob)
+            .optional()?)
     }
 
-    /// 记住某个主机下发的设备 token。
-    pub fn set_server_token(&self, host: &str, token: &[u8]) -> Result<(), StoreError> {
+    /// 记住指定服务器下发给此账号的设备 token。
+    pub fn set_server_token(
+        &self,
+        host: &str,
+        username: &str,
+        token: &[u8],
+    ) -> Result<(), StoreError> {
         self.conn.execute(
-            "INSERT INTO server_token (host, token) VALUES (?1, ?2) \
-             ON CONFLICT(host) DO UPDATE SET token = excluded.token",
-            params![host, token],
+            "INSERT INTO account_token (host, username, token) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(host, username) DO UPDATE SET token = excluded.token",
+            params![address_key(host)?, username, token],
         )?;
         Ok(())
     }
 
-    /// 忘掉某个主机下发的设备 token（服务器换了账号/删了设备绑定后用）。
-    pub fn forget_server_token(&self, host: &str) -> Result<bool, StoreError> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM server_token WHERE host = ?1", params![host])?;
-        Ok(changed > 0)
-    }
-
-    /// 忘掉某个主机的信任（换证书后用）。
+    /// 忘掉某个主机的信任和全部免密凭据，兼容旧库中的地址写法。
     pub fn forget(&self, host: &str) -> Result<bool, StoreError> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM trust WHERE host = ?1", params![host])?;
-        Ok(changed > 0)
+        let host = address_key(host)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let mut changed = false;
+        for (alias, _) in trust_entries(&tx, &host)? {
+            changed |= tx.execute("DELETE FROM trust WHERE host = ?1", params![alias])? > 0;
+        }
+        changed |= tx.execute("DELETE FROM account_token WHERE host = ?1", params![host])? > 0;
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// 取一个设置项。没存过就是 `None`（调用方给默认值，别在这里编一个）。
@@ -229,6 +227,91 @@ impl ClientStore {
             .execute("DELETE FROM settings WHERE k = ?1", params![key])?;
         Ok(changed > 0)
     }
+}
+
+/// 规范化服务器地址。省略端口或使用裸 IPv6 时，端口为 64738。
+pub fn normalize_server_address(text: &str) -> Result<String, String> {
+    use std::net::Ipv6Addr;
+    const DEFAULT_PORT: u16 = 64738;
+    let text = text.trim();
+    let invalid = || format!("服务器地址无效：{text:?}");
+    let parse_port = |port: &str| {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        port.parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(invalid)
+    };
+    if let Some(bracketed) = text.strip_prefix('[') {
+        let (ip, rest) = bracketed.split_once(']').ok_or_else(invalid)?;
+        let ip = ip.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+        let port = if rest.is_empty() {
+            DEFAULT_PORT
+        } else {
+            parse_port(rest.strip_prefix(':').ok_or_else(invalid)?)?
+        };
+        return Ok(format!("[{ip}]:{port}"));
+    }
+    if let Ok(ip) = text.parse::<Ipv6Addr>() {
+        return Ok(format!("[{ip}]:{DEFAULT_PORT}"));
+    }
+    let (host, port) = match text.split_once(':') {
+        Some((host, port)) => (host, parse_port(port)?),
+        None => (text, DEFAULT_PORT),
+    };
+    // 保留 DNS 根标签：绝对域名不能按系统搜索域补全。
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.is_empty()
+        || name.split('.').any(str::is_empty)
+        || name
+            .chars()
+            .any(|c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.')))
+    {
+        return Err(invalid());
+    }
+    Ok(format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
+fn address_key(host: &str) -> Result<String, StoreError> {
+    normalize_server_address(host).map_err(StoreError::Schema)
+}
+
+fn trust_entries(
+    conn: &rusqlite::Connection,
+    host: &str,
+) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+    let mut statement = conn.prepare("SELECT host, fingerprint FROM trust")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut entries = Vec::new();
+    for row in rows {
+        let (alias, bytes) = row?;
+        if normalize_server_address(&alias).as_deref() == Ok(host) {
+            entries.push((alias, bytes));
+        }
+    }
+    Ok(entries)
+}
+
+fn read_fingerprint(
+    conn: &rusqlite::Connection,
+    host: &str,
+) -> Result<Option<[u8; 32]>, StoreError> {
+    let mut known = None;
+    for (_, bytes) in trust_entries(conn, host)? {
+        let fingerprint = <[u8; 32]>::try_from(bytes.as_slice())
+            .map_err(|_| StoreError::Schema("证书指纹长度错误".to_owned()))?;
+        if known.is_some_and(|previous| previous != fingerprint) {
+            return Err(StoreError::Schema(
+                "同一地址的旧证书指纹不一致，请核对后忘记信任".to_owned(),
+            ));
+        }
+        known = Some(fingerprint);
+    }
+    Ok(known)
 }
 
 /// 把 16 字节设备号写成人能念的样子：`A1B2-C3D4-E5F6-7890-A1B2-C3D4-E5F6-7890`。
@@ -373,15 +456,95 @@ mod tests {
     }
 
     #[test]
-    fn server_tokens_are_per_host_and_overwritable() {
-        let store = ClientStore::open_memory().expect("内存库");
-        assert!(store.server_token("a:1").unwrap().is_none());
-        store.set_server_token("a:1", &[1, 2, 3]).unwrap();
-        store.set_server_token("a:1", &[4, 5]).unwrap();
-        assert_eq!(store.server_token("a:1").unwrap(), Some(vec![4, 5]));
-        assert!(store.server_token("b:1").unwrap().is_none(), "不能串台");
-        assert!(store.forget_server_token("a:1").unwrap());
-        assert!(store.server_token("a:1").unwrap().is_none());
+    fn server_tokens_are_per_account_and_share_a_normalized_address() {
+        let store = ClientStore::open_memory().unwrap();
+        store
+            .set_server_token(" Voice.Example ", "Alice", &[1])
+            .unwrap();
+        store
+            .set_server_token("voice.example:64738", "Bob", &[2])
+            .unwrap();
+        assert_eq!(
+            store.server_token("voice.example:064738", "Alice").unwrap(),
+            Some(vec![1])
+        );
+        assert_eq!(
+            store.server_token("VOICE.EXAMPLE", "Bob").unwrap(),
+            Some(vec![2])
+        );
+        assert!(
+            store
+                .server_token("voice.example", "alice")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .server_token("voice.example:64739", "Alice")
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.forget("Voice.Example").unwrap());
+        assert!(
+            store
+                .server_token("voice.example", "Alice")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .server_token("voice.example", "Bob")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn old_address_spelling_keeps_its_pin_until_explicitly_forgotten() {
+        let store = ClientStore::open_memory().unwrap();
+        let fingerprint = [1u8; 32];
+        store
+            .conn
+            .execute(
+                "INSERT INTO trust(host, fingerprint) VALUES (?1, ?2)",
+                params!["VOICE.EXAMPLE:064738", fingerprint.as_slice()],
+            )
+            .unwrap();
+        assert_eq!(
+            store.fingerprint("voice.example").unwrap(),
+            Some(fingerprint)
+        );
+        assert_eq!(
+            store.pin_or_get("voice.example", &[2; 32]).unwrap(),
+            fingerprint
+        );
+        assert!(store.forget("voice.example:64738").unwrap());
+        assert_eq!(store.fingerprint("voice.example").unwrap(), None);
+    }
+
+    #[test]
+    fn v2_unattributed_tokens_do_not_survive_as_credentials() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE server_token(host TEXT PRIMARY KEY, token BLOB);
+            INSERT INTO server_token VALUES ('voice.example:64738', x'1234');
+            PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        crate::migrate(&conn, SCHEMA, VERSION).unwrap();
+        let store = ClientStore { conn };
+        assert!(
+            store
+                .server_token("voice.example", "alice")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .server_token("voice.example", "bob")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -456,7 +619,8 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2, "迁移之后版本号要写回去");
+        assert_eq!(version, VERSION, "迁移之后版本号要写回去");
+        drop(store);
         let _ = std::fs::remove_file(&path);
     }
 

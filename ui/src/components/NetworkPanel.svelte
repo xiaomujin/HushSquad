@@ -93,8 +93,12 @@
       </div>
       <div class="row"><span class="k">上行码率</span><span class="v">{app.net?.kbps ?? 0} kbps</span></div>
       <div class="row">
-        <span class="k">欠载 / 环满丢</span>
-        <span class="v">{app.net?.underruns ?? 0} / {app.net?.ring_drops ?? '—'}</span>
+        <span class="k">播放欠载</span>
+        <span class="v">{app.net?.underruns ?? '—'} 帧</span>
+      </div>
+      <div class="row">
+        <span class="k">本地环满丢弃</span>
+        <span class="v">{app.net?.ring_drops ?? '—'} 包 / {app.net?.pcm_dropped_samples ?? '—'} 样本</span>
       </div>
       <div class="row">
         <span class="k">tick 频率</span>

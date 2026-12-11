@@ -6,6 +6,8 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type {
   Account,
+  AudioDevices,
+  AudioStatus,
   Backend,
   Channel as ChannelInfo,
   ConnectRequest,
@@ -33,7 +35,9 @@ interface WireState {
   perms: number;
   muted: boolean;
   deafened: boolean;
+  audio: AudioStatus;
   channels: ChannelInfo[];
+  default_channel_users?: number | null;
   members: Member[];
 }
 
@@ -46,6 +50,7 @@ interface WireNet {
   rtt_p95_ms: number;
   underruns: number;
   ring_drops: number;
+  pcm_dropped_samples: number;
   kbps: number;
   tick_hz: number;
 }
@@ -79,7 +84,7 @@ export class TauriBackend implements Backend {
       // `trust` 不传：v1 的信任策略是 TOFU（第一次记住指纹、变了就拒绝），
       // 由 Rust 侧落盘，界面上还没有「手抄指纹」这一步。
       await invoke('connect', {
-        request: { addr: req.addr, identity: req.identity, voice: req.voice },
+        request: { addr: req.addr, identity: req.identity, voice: req.voice, audio: req.audio },
         events,
       });
     } catch (error) {
@@ -90,12 +95,15 @@ export class TauriBackend implements Backend {
 
   async disconnect(): Promise<void> {
     const events = this.#events;
-    await invoke('disconnect');
-    if (this.#events === events) {
-      if (events) events.onmessage = () => {};
-      this.#events = null;
-      this.#handlers?.onPhase('disconnected');
+    this.#events = null;
+    try {
+      await invoke('disconnect');
+    } catch (error) {
+      if (!this.#events) this.#events = events;
+      throw error;
     }
+    if (events) events.onmessage = () => {};
+    if (!this.#events) this.#handlers?.onPhase('disconnected');
   }
 
   /** 重连期间那颗「立即重试」：让监督线程别再等退避，现在就连。 */
@@ -143,6 +151,10 @@ export class TauriBackend implements Backend {
    * 它只改**本机**的发包时机，与服务器无关；连接之前改也有效（值会跟着
    * `connect` 的 `voice` 一起下去）。
    */
+  async listDevices(): Promise<AudioDevices> {
+    return invoke<AudioDevices>('list_devices');
+  }
+
   async setVoice(settings: VoiceSettings): Promise<void> {
     await invoke('set_voice', {
       mode: settings.mode,
@@ -245,8 +257,9 @@ export class TauriBackend implements Backend {
     switch (event.kind) {
       case 'state':
         handlers.onPhase(event.phase, event.error ?? undefined);
-        handlers.onChannels(event.channels, event.self_channel);
+        handlers.onChannels(event.channels, event.self_channel, event.default_channel_users ?? undefined);
         handlers.onMembers(event.members, event.self_user_id);
+        handlers.onAudio(event.audio);
         handlers.onPerms(event.perms);
         break;
       case 'meters':
@@ -280,6 +293,7 @@ function toNet(wire: WireNet): Net {
     rtt_p95: wire.rtt_p95_ms,
     underruns: wire.underruns,
     ring_drops: wire.ring_drops,
+    pcm_dropped_samples: wire.pcm_dropped_samples,
     kbps: Math.round(wire.kbps * 10) / 10,
     tick_hz: wire.tick_hz,
   };

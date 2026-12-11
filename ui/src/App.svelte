@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import ConnectScreen from './components/ConnectScreen.svelte';
   import ContextMenu from './components/ContextMenu.svelte';
   import RoomScreen from './components/RoomScreen.svelte';
   import SettingsScreen from './components/SettingsScreen.svelte';
   import { backend } from './lib/backend';
+  import { DEFAULT_CHANNEL_USERS } from './lib/ipc';
   import { menu } from './lib/menu.svelte';
   import { app } from './lib/state.svelte';
 
@@ -20,16 +22,14 @@
   }
 
   function hasRoomSession(): boolean {
-    return app.phase === 'in_channel' || app.phase === 'joining';
+    return app.phase === 'connected' || app.phase === 'in_channel' || app.phase === 'joining';
   }
 
   // 后端事件 → 镜像。低频事件走这里；高频电平也在同一条流上（Tauri 侧是 Channel<T>）。
   backend.subscribe({
     onPhase(phase, error) {
-      // 重连期间新会话会从 authenticating 一路走到 in_channel。中间这几步不该把
-      // 「重连中」的横幅收掉——那会让界面闪一下，看起来像连上了又断了。
-      // 只有真的进了频道（或者彻底失败）才离开重连态。
-      const transient = phase === 'authenticating' || phase === 'connected' || phase === 'joining';
+      // 启动完成后，已连接的大厅和频道都可以替换重连横幅。
+      const transient = phase === 'authenticating' || phase === 'joining';
       if (app.phase === 'reconnecting' && transient) return;
       app.phase = phase;
       app.error = error;
@@ -48,11 +48,10 @@
         void refreshPtt();
       }
     },
-    onChannels(channels, selfChannel) {
-      // 服务器给了新快照：以它为准。丢掉拖拽的覆盖层，这就是「回滚」的全部。
-      app.dropPendingTree();
+    onChannels(channels, selfChannel, defaultChannelUsers) {
       app.channels = channels;
       app.selfChannel = selfChannel;
+      app.defaultChannelUsers = defaultChannelUsers ?? DEFAULT_CHANNEL_USERS;
     },
     onMembers(members, selfUserId) {
       app.members = members;
@@ -63,6 +62,9 @@
         app.selfMute = me.self_mute;
         app.deafen = me.self_deaf;
       }
+    },
+    onAudio(audio) {
+      app.audio = audio;
     },
     onMeters(meters) {
       if (hasRoomSession()) app.meters = meters;
@@ -77,9 +79,7 @@
       if (hasRoomSession()) app.net = net;
     },
     onNotice(message) {
-      // 服务器拒绝了一次操作：提示一下就好，连接和语音都不受影响。
-      // 顺手丢掉拖拽的覆盖层——拒绝意味着「你以为的顺序」不成立，回到服务器的样子。
-      app.dropPendingTree();
+      // 频道编辑由对应的 IPC 完成，底部提示只显示独立通知。
       app.notify(message);
     },
   });
@@ -93,15 +93,16 @@
     const collapse = q.get('collapse');
     if (collapse) app.collapsed = collapse.split(',').map(Number);
     if (q.get('autoconnect') === '1') {
-      void backend.connect({
+      untrack(() => void backend.connect({
         addr: app.addr,
         identity: { kind: 'anonymous' },
         trust: { kind: 'remember', fingerprint: 'dev' },
         voice: app.voice,
-      });
+        audio: app.audioSettings,
+      }));
     }
   });
-  const inRoom = $derived(app.phase === 'in_channel' || app.phase === 'joining' || app.phase === 'reconnecting');
+  const inRoom = $derived(hasRoomSession() || app.phase === 'reconnecting');
 
   // 按键说话（B1）：界面**不监听键盘**。
   //
@@ -115,10 +116,7 @@
 
   // ---------------------------------------------------------------- 设置落盘（B4）
   //
-  // 只存**真的存在**的偏好：说话方式、灵敏度、视图、上次的服务器地址。
-  // 设备选择与处理档还没接到会话（设置页那两个控件目前只是显示），存一个不起作用的
-  // 值等于骗人，所以等它们真接上了再加。
-  const SETTING_KEYS = ['voice_mode', 'voice_threshold', 'view', 'addr'] as const;
+  const SETTING_KEYS = ['voice_mode', 'voice_threshold', 'view', 'addr', 'audio_mic', 'audio_speaker', 'audio_chain'] as const;
   let settingsLoaded = $state(false);
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -136,6 +134,9 @@
         }
         if (saved.view === 'grid' || saved.view === 'list') app.view = saved.view;
         if (saved.addr) app.addr = saved.addr;
+        app.mic = saved.audio_mic || null;
+        app.speaker = saved.audio_speaker || null;
+        if (saved.audio_chain) app.chain = saved.audio_chain;
       })
       .catch(() => {
         // 读不到就用默认值：一个存坏的库不该让界面起不来。
@@ -152,6 +153,9 @@
       voice_threshold: String(app.voice.threshold_db),
       view: app.view,
       addr: app.addr,
+      audio_mic: app.mic ?? '',
+      audio_speaker: app.speaker ?? '',
+      audio_chain: app.chain,
     };
     if (!settingsLoaded) return;
     clearTimeout(saveTimer);

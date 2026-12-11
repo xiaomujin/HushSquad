@@ -13,6 +13,11 @@
 pub mod control;
 pub mod voice;
 
+/// 默认频道人数上限（含本机）。频道可以单独配置到 [`MAX_CHANNEL_USERS`]。
+pub const DEFAULT_CHANNEL_USERS: u32 = 32;
+/// 单频道人数硬上限（32 路远端混音 + 本机）。
+pub const MAX_CHANNEL_USERS: u32 = 33;
+
 pub use control::{
     ControlError, ControlMessage, Framer, MAX_CONTROL_FRAME, PROTOCOL_VERSION, caps, decode_body,
     encode_body, encode_frame,

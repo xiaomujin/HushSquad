@@ -38,6 +38,29 @@ use audio_io::{
     CaptureHandle, Devices, PlayoutHandle, RateRange, SampleSource, StreamEvent, StreamFormat,
 };
 
+use crate::host::AudioStreamView;
+
+/// 界面可选处理档，按当前编译的音频处理能力过滤。
+#[must_use]
+pub fn available_chains() -> Vec<&'static str> {
+    [
+        "none",
+        "highpass,agc2",
+        "highpass,rnn,agc2",
+        "highpass,dfn3,agc2",
+    ]
+    .into_iter()
+    .filter(|spec| {
+        ChainDesc::parse(spec).is_ok_and(|desc| {
+            desc.stages()
+                .iter()
+                .copied()
+                .all(audio_core::stages::stage_available)
+        })
+    })
+    .collect()
+}
+
 /// 采集环深度（帧）。占用不等于延迟，但环太深会把「跟不上」藏起来。
 const CAPTURE_RING_FRAMES: usize = 16;
 
@@ -167,6 +190,7 @@ pub struct Capture {
     handle: CaptureHandle,
     ring: rtrb::Consumer<f32>,
     chain: Chain,
+    chain_spec: String,
     codec: OpusCodec,
     frames: u64,
     starved: u64,
@@ -190,6 +214,7 @@ impl Capture {
             handle,
             ring,
             chain,
+            chain_spec: desc.to_string(),
             codec,
             frames: 0,
             starved: 0,
@@ -270,6 +295,26 @@ impl Capture {
     pub fn format(&self) -> StreamFormat {
         self.handle.format
     }
+
+    /// 当前会话实际打开的设备与格式。
+    #[must_use]
+    pub fn stream_view(&self) -> AudioStreamView {
+        stream_view(&self.handle.device_name, self.handle.format)
+    }
+
+    /// 实际运行的处理链。
+    #[must_use]
+    pub fn chain_spec(&self) -> &str {
+        &self.chain_spec
+    }
+}
+
+fn stream_view(name: &str, format: StreamFormat) -> AudioStreamView {
+    AudioStreamView {
+        name: name.to_owned(),
+        sample_rate: format.sample_rate,
+        channels: format.channels,
+    }
 }
 
 /// 下行：混音器（在播放回调里）+ 各路音源的控制端。
@@ -323,6 +368,12 @@ impl Playout {
     #[must_use]
     pub fn format(&self) -> StreamFormat {
         self.handle.format
+    }
+
+    /// 当前会话实际打开的设备与格式。
+    #[must_use]
+    pub fn stream_view(&self) -> AudioStreamView {
+        stream_view(&self.handle.device_name, self.handle.format)
     }
 }
 
@@ -449,6 +500,18 @@ mod tests {
     use super::*;
 
     /// 常数音源：验证「混音器 → 播放回调」这条新接缝真的在出声。
+    #[test]
+    fn available_tiers_follow_compiled_denoisers() {
+        let chains = available_chains();
+        assert!(chains.contains(&"none"));
+        assert!(chains.contains(&"highpass,agc2"));
+        assert!(chains.contains(&"highpass,rnn,agc2"));
+        assert_eq!(
+            chains.contains(&"highpass,dfn3,agc2"),
+            audio_core::stages::stage_available(audio_core::StageKind::Dfn3)
+        );
+    }
+
     struct Constant(f32);
 
     impl audio_core::TrackSource for Constant {

@@ -39,7 +39,7 @@ use transport::{EXPORTER_LEN, derive_voice_keys};
 
 pub use auth::{AuthMethod, AuthOutcome, Authenticator, UserAdmin, UserDb, UserEntry, UserRecord};
 pub use channel::{Channel, ChannelId, UserId};
-pub use channel_store::{ChannelRow, ChannelStore};
+pub use channel_store::{ChannelRow, ChannelSnapshot, ChannelStore};
 pub use control::{Action, ControlCompletion, ControlJob, ControlStep};
 pub use events::{Event, KillReason, MAX_EVENTS};
 pub use metrics::{DropReason, Metrics};
@@ -76,7 +76,7 @@ impl Default for ServerConfig {
         Self {
             max_voice_pps: 150,
             max_control_msgs_per_sec: 50,
-            max_channel_users: 32,
+            max_channel_users: protocol::DEFAULT_CHANNEL_USERS,
             max_sessions: 256,
             // 10 个包 = 100 ms 的连续伪造。正常网络抖动不会连错 10 个。
             auth_failure_limit: 10,
@@ -86,7 +86,7 @@ impl Default for ServerConfig {
                 max_control_msgs_per_sec: 50,
                 max_voice_pps: 150,
                 max_voice_payload_bytes: 400,
-                max_channel_users: 32,
+                max_channel_users: protocol::DEFAULT_CHANNEL_USERS,
                 max_listening_channels: 8,
                 ping_interval_ms: 15_000,
                 ping_timeout_ms: 45_000,
@@ -115,7 +115,7 @@ pub struct Server {
     next_sender_id: u32,
     // 注意：**没有** next_user_id。用户 id 来自用户表（认证结果），不是会话序号 ——
     // 用会话序号当 user_id 会让「谁是谁」取决于连接顺序（见 on_auth 的注释）。
-    next_channel_id: u32,
+    channel_id_high_water: ChannelId,
     /// 全局单调的成员快照版本，见模块注释第 2 条。
     next_epoch: u16,
     /// 未绑定源地址的限速（防 Bind 洪泛）。
@@ -146,7 +146,11 @@ impl core::fmt::Debug for Server {
 impl Server {
     /// 新建。
     #[must_use]
-    pub fn new(config: ServerConfig) -> Self {
+    pub fn new(mut config: ServerConfig) -> Self {
+        config.max_channel_users = config
+            .max_channel_users
+            .clamp(1, protocol::MAX_CHANNEL_USERS);
+        config.limits.max_channel_users = config.max_channel_users;
         Self {
             unbound_rate: RateMeter::new(config.max_voice_pps),
             authenticator: std::sync::Arc::new(UserDb::new()),
@@ -161,7 +165,7 @@ impl Server {
             // 0 是「未分配」的哨兵值，从 1 开始发号。
             next_session_id: 1,
             next_sender_id: 1,
-            next_channel_id: 1,
+            channel_id_high_water: 0,
             next_epoch: 1,
             scratch: Vec::with_capacity(protocol::MAX_ON_WIRE),
             events: std::collections::VecDeque::with_capacity(MAX_EVENTS),
@@ -244,18 +248,27 @@ impl Server {
         let Some(store) = self.channel_store() else {
             return Ok(0);
         };
-        let rows = store.load()?;
-        self.channels.clear();
-        self.next_channel_id = 1;
-        for row in &rows {
-            let mut channel = Channel::new(row.channel_id, row.parent_id, row.name.clone());
+        let snapshot = store.load()?;
+        let mut channels = BTreeMap::new();
+        for row in snapshot.rows {
+            if row.channel_id == 0 || row.channel_id > snapshot.id_high_water {
+                return Err("存储中的频道 ID 与高水位不一致".to_owned());
+            }
+            let mut channel = Channel::new(row.channel_id, row.parent_id, row.name);
             channel.position = row.position;
-            channel.max_users = row.max_users;
+            channel.max_users = row.max_users.min(protocol::MAX_CHANNEL_USERS);
             channel.flags = row.flags;
-            channel.description = row.description.clone();
-            self.insert_channel(channel);
+            channel.description = row.description;
+            if channels.insert(channel.id, channel).is_some() {
+                return Err("存储中有重复的频道 ID".to_owned());
+            }
         }
-        Ok(rows.len())
+        for channel in channels.values_mut() {
+            channel.epoch = self.bump_epoch();
+        }
+        self.channels = channels;
+        self.channel_id_high_water = self.channel_id_high_water.max(snapshot.id_high_water);
+        Ok(self.channels.len())
     }
 
     /// 把内存里这棵树写回存储。没装存储时什么也不做（返回 `Ok`）。
@@ -263,22 +276,26 @@ impl Server {
         let Some(store) = self.channel_store() else {
             return Ok(());
         };
-        store.save(&self.channel_rows())
+        store.save(&self.channel_snapshot())
     }
 
-    fn channel_rows(&self) -> Vec<ChannelRow> {
-        self.channels
-            .values()
-            .map(|c| ChannelRow {
-                channel_id: c.id,
-                parent_id: c.parent,
-                name: c.name.clone(),
-                position: c.position,
-                max_users: c.max_users,
-                flags: c.flags,
-                description: c.description.clone(),
-            })
-            .collect()
+    fn channel_snapshot(&self) -> ChannelSnapshot {
+        ChannelSnapshot {
+            id_high_water: self.channel_id_high_water,
+            rows: self
+                .channels
+                .values()
+                .map(|c| ChannelRow {
+                    channel_id: c.id,
+                    parent_id: c.parent,
+                    name: c.name.clone(),
+                    position: c.position,
+                    max_users: c.advertised_max_users(),
+                    flags: c.flags,
+                    description: c.description.clone(),
+                })
+                .collect(),
+        }
     }
 
     /// 某个频道的直接子频道，按 `position` 排序（相同则按 id）。
@@ -367,30 +384,31 @@ impl Server {
         &mut self.metrics
     }
 
-    /// 建一个频道（追加到同级末尾），返回 id。
+    /// 给新建的测试或内存服务器加一个频道（追加到同级末尾）。
+    ///
+    /// # Panics
+    /// 频道 ID 已耗尽时 panic。生产入口使用 [`Self::try_add_channel`]。
     pub fn add_channel(&mut self, parent: ChannelId, name: impl Into<String>) -> ChannelId {
-        let position = self.children_of(parent).len() as u32;
-        let mut channel = Channel::new(0, parent, name);
-        channel.position = position;
-        self.insert_channel(channel)
+        self.try_add_channel(parent, name).expect("频道 ID 已耗尽")
     }
 
-    /// 把一个已经填好的频道插进树里，返回 id。
-    ///
-    /// `id == 0` 表示「请发一个新号」；非 0 表示「这是从库里读回来的，id 必须原样保留」。
-    /// 两种调用都要经过这里，是为了让**发号只有一处**：`next_channel_id` 永远大于
-    /// 树里出现过的任何 id。
-    pub fn insert_channel(&mut self, mut channel: Channel) -> ChannelId {
-        if channel.id == 0 {
-            channel.id = self.next_channel_id;
-            self.next_channel_id += 1;
-        } else {
-            self.next_channel_id = self.next_channel_id.max(channel.id.saturating_add(1));
-        }
+    /// 建一个频道（追加到同级末尾）。频道 ID 耗尽时返回 `None`。
+    pub fn try_add_channel(
+        &mut self,
+        parent: ChannelId,
+        name: impl Into<String>,
+    ) -> Option<ChannelId> {
+        self.insert_channel(Channel::new(0, parent, name))
+    }
+
+    fn insert_channel(&mut self, mut channel: Channel) -> Option<ChannelId> {
+        let id = self.channel_id_high_water.checked_add(1)?;
+        channel.id = id;
+        channel.position = self.children_of(channel.parent).len() as u32;
         channel.epoch = self.bump_epoch();
-        let id = channel.id;
+        self.channel_id_high_water = id;
         self.channels.insert(id, channel);
-        id
+        Some(id)
     }
 
     /// 频道。
@@ -482,6 +500,7 @@ impl Server {
             addr: None,
             channel: None,
             state: SessionState::AwaitHello,
+            caps: 0,
             self_mute: false,
             self_deaf: false,
             server_mute: false,
@@ -530,11 +549,7 @@ impl Server {
         }
         self.by_token.remove(&session.voice_token);
         if let Some(channel_id) = session.channel {
-            let epoch = self.bump_epoch();
-            if let Some(channel) = self.channels.get_mut(&channel_id) {
-                channel.members.remove(&session.user_id);
-                channel.epoch = epoch;
-            }
+            self.remove_channel_member(channel_id, session.user_id);
         }
         self.metrics.sessions_closed += 1;
         self.emit(Event::SessionClosed { session: id });
@@ -598,11 +613,7 @@ impl Server {
         };
         // 先从旧频道出来。
         if let Some(old) = self.sessions.get(&session_id).and_then(|s| s.channel) {
-            let epoch = self.bump_epoch();
-            if let Some(channel) = self.channels.get_mut(&old) {
-                channel.members.remove(&user_id);
-                channel.epoch = epoch;
-            }
+            self.remove_channel_member(old, user_id);
         }
         let epoch = self.bump_epoch();
         if let Some(channel) = self.channels.get_mut(&channel_id) {
@@ -627,11 +638,23 @@ impl Server {
             session: session_id,
             channel: channel_id,
         });
+        self.remove_channel_member(channel_id, user_id);
+    }
+
+    fn remove_channel_member(&mut self, channel_id: ChannelId, user_id: UserId) {
         let epoch = self.bump_epoch();
         if let Some(channel) = self.channels.get_mut(&channel_id) {
             channel.members.remove(&user_id);
             channel.epoch = epoch;
         }
+    }
+
+    fn channel_sessions(&self, channel_id: ChannelId) -> impl Iterator<Item = &Session> {
+        let channel = self.channel(channel_id);
+        self.sessions_ready().filter(move |session| {
+            session.channel == Some(channel_id)
+                && channel.is_some_and(|c| c.members.contains(&session.user_id))
+        })
     }
 
     /// 同频道里的其他会话 id。
@@ -649,12 +672,8 @@ impl Server {
         if !session.is_ready() || !channel.members.contains(&session.user_id) {
             return Vec::new();
         }
-        self.sessions_ready()
-            .filter(|peer| {
-                peer.user_id != session.user_id
-                    && peer.channel == Some(channel_id)
-                    && channel.members.contains(&peer.user_id)
-            })
+        self.channel_sessions(channel_id)
+            .filter(|peer| peer.user_id != session.user_id)
             .map(|peer| peer.id)
             .collect()
     }

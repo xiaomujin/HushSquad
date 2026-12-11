@@ -124,6 +124,15 @@ pub trait UserAdmin: core::fmt::Debug + Send + Sync {
     /// 列出全部账号（含离线的）。
     fn list_users(&self) -> Result<Vec<UserEntry>, AuthError>;
 
+    /// 按账号 ID 升序列出 `after` 之后的至多 `limit` 条记录。
+    fn list_users_after(&self, after: UserId, limit: usize) -> Result<Vec<UserEntry>, AuthError> {
+        let mut entries = self.list_users()?;
+        entries.retain(|entry| entry.user_id > after);
+        entries.sort_unstable_by_key(|entry| entry.user_id);
+        entries.truncate(limit);
+        Ok(entries)
+    }
+
     /// 权限快照未变时，在一个事务里应用整批变更。
     /// `expected` 包含校验时列出的所有账号与权限，顺序任意。快照过时返回 [`AuthError::Conflict`]。
     fn set_perms_batch(

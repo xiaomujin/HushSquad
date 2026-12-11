@@ -24,6 +24,8 @@ pub const PREFERRED_SAMPLE_RATE: u32 = 48_000;
 pub struct DeviceInfo {
     /// 设备名（cpal 的 `Display`，Windows 上是 WASAPI 的友好名）。
     pub name: String,
+    /// 供桌面界面精确选中设备的选择符。
+    pub selector: Option<String>,
     /// 是否是系统默认设备。
     pub is_default: bool,
 }
@@ -339,6 +341,8 @@ pub struct CaptureHandle {
     stream: cpal::Stream,
     /// 实际格式。
     pub format: StreamFormat,
+    /// 实际打开的设备名。
+    pub device_name: String,
     /// 计数。
     pub stats: Arc<CaptureStats>,
     /// 回调看门狗。只为 Drop 而持有：drop 即停监视。
@@ -365,6 +369,8 @@ pub struct PlayoutHandle {
     stream: cpal::Stream,
     /// 实际格式。
     pub format: StreamFormat,
+    /// 实际打开的设备名。
+    pub device_name: String,
     /// 计数。
     pub stats: Arc<PlayoutStats>,
     /// 回调看门狗。只为 Drop 而持有：drop 即停监视。
@@ -389,30 +395,33 @@ impl PlayoutHandle {
 /// 枚举输入/输出设备。
 pub fn list_devices() -> Result<Devices, AudioIoError> {
     let host = cpal::default_host();
-    let default_in = host.default_input_device().map(|d| d.to_string());
-    let default_out = host.default_output_device().map(|d| d.to_string());
-
-    let mut inputs = Vec::new();
-    for device in host
+    let default_in = host.default_input_device();
+    let default_out = host.default_output_device();
+    let inputs = host
         .input_devices()
         .map_err(|e| AudioIoError::Stream(e.to_string()))?
-    {
-        let name = device.to_string();
-        let is_default = default_in.as_deref() == Some(name.as_str());
-        inputs.push(DeviceInfo { name, is_default });
-    }
-
-    let mut outputs = Vec::new();
-    for device in host
+        .map(|device| device_info(&device, default_in.as_ref()))
+        .collect();
+    let outputs = host
         .output_devices()
         .map_err(|e| AudioIoError::Stream(e.to_string()))?
-    {
-        let name = device.to_string();
-        let is_default = default_out.as_deref() == Some(name.as_str());
-        outputs.push(DeviceInfo { name, is_default });
-    }
-
+        .map(|device| device_info(&device, default_out.as_ref()))
+        .collect();
     Ok(Devices { inputs, outputs })
+}
+
+fn device_info(device: &cpal::Device, default: Option<&cpal::Device>) -> DeviceInfo {
+    let name = device.to_string();
+    let id = device.id().ok();
+    let is_default = default.is_some_and(|default| match (&id, default.id()) {
+        (Some(id), Ok(default_id)) => *id == default_id,
+        _ => default.to_string() == name,
+    });
+    DeviceInfo {
+        name,
+        selector: id.map(|id| format!("id:{id}")),
+        is_default,
+    }
 }
 
 fn find_device(
@@ -439,16 +448,22 @@ fn find_device(
                     .map_err(|e| AudioIoError::Stream(e.to_string()))?
                     .collect::<Vec<_>>()
             };
+            let not_found = || AudioIoError::NoSuchDevice {
+                requested: requested.to_owned(),
+                available: devices.iter().map(ToString::to_string).collect(),
+            };
+            if let Some(id) = requested.strip_prefix("id:") {
+                let id: cpal::DeviceId = id.parse().map_err(|_| not_found())?;
+                return devices
+                    .iter()
+                    .find(|device| device.id().is_ok_and(|found| found == id))
+                    .cloned()
+                    .ok_or_else(not_found);
+            }
             // 精确匹配优先，其次子串匹配（命令行里手打全名很痛苦）。
             let exact = devices.iter().find(|d| d.to_string() == requested);
             let fuzzy = devices.iter().find(|d| d.to_string().contains(requested));
-            exact
-                .or(fuzzy)
-                .cloned()
-                .ok_or_else(|| AudioIoError::NoSuchDevice {
-                    requested: requested.to_owned(),
-                    available: devices.iter().map(ToString::to_string).collect(),
-                })
+            exact.or(fuzzy).cloned().ok_or_else(not_found)
         }
     }
 }
@@ -512,6 +527,14 @@ fn choose_config(
     };
 
     Ok((chosen.config(), chosen.sample_format()))
+}
+
+/// 对指定设备查询语音流的 48 kHz 配置。结果基于枚举时刻，开流仍可能失败。
+pub fn supports_voice_rate(device_name: Option<&str>, input: bool) -> Result<bool, AudioIoError> {
+    let host = cpal::default_host();
+    let device = find_device(&host, device_name, input)?;
+    let (config, format) = choose_config(&device, input, PREFERRED_SAMPLE_RATE)?;
+    Ok(config.sample_rate == PREFERRED_SAMPLE_RATE && format_rank(format) < 6)
 }
 
 /// 一个设备接受的采样率区间（含两端）。
@@ -727,6 +750,7 @@ fn start_capture_impl(
 
     Ok(CaptureHandle {
         stream,
+        device_name: device.to_string(),
         format,
         stats: shared,
         _watchdog: watchdog,
@@ -970,6 +994,7 @@ pub fn start_playout_source(
 
     Ok(PlayoutHandle {
         stream,
+        device_name: device.to_string(),
         format,
         stats: shared,
         _watchdog: watchdog,

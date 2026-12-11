@@ -135,12 +135,9 @@ pub fn roles() -> (Server, MemAdmin) {
 }
 
 /// 频道树存储的内存实现（测试用）。
-///
-/// 生产里是 SQLite（`store::channels`），但「什么时候写、写进去的是什么」全由
-/// `server-core` 决定，所以一张表就能测干净。
 #[derive(Debug, Clone, Default)]
 pub struct MemTree {
-    rows: std::sync::Arc<std::sync::Mutex<Vec<server_core::ChannelRow>>>,
+    data: std::sync::Arc<std::sync::Mutex<server_core::ChannelSnapshot>>,
 }
 
 impl MemTree {
@@ -153,33 +150,38 @@ impl MemTree {
     /// 按 `(id, 父级, 名字, 顺序)` 预置一棵树。
     #[must_use]
     pub fn with(rows: &[(u32, u32, &str, u32)]) -> Self {
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(id, parent, name, position)| server_core::ChannelRow {
+                channel_id: *id,
+                parent_id: *parent,
+                name: (*name).to_owned(),
+                position: *position,
+                max_users: 0,
+                flags: 0,
+                description: String::new(),
+            })
+            .collect();
+        Self::from_snapshot(server_core::ChannelSnapshot {
+            id_high_water: rows.iter().map(|row| row.channel_id).max().unwrap_or(0),
+            rows,
+        })
+    }
+
+    pub fn from_snapshot(snapshot: server_core::ChannelSnapshot) -> Self {
         Self {
-            rows: std::sync::Arc::new(std::sync::Mutex::new(
-                rows.iter()
-                    .map(|(id, parent, name, position)| server_core::ChannelRow {
-                        channel_id: *id,
-                        parent_id: *parent,
-                        name: (*name).to_owned(),
-                        position: *position,
-                        max_users: 0,
-                        flags: 0,
-                        description: String::new(),
-                    })
-                    .collect(),
-            )),
+            data: std::sync::Arc::new(std::sync::Mutex::new(snapshot)),
         }
     }
 
-    /// 现在库里是什么（断言用）。
-    #[must_use]
-    pub fn rows(&self) -> Vec<server_core::ChannelRow> {
-        self.rows.lock().expect("锁没中毒").clone()
+    pub fn snapshot(&self) -> server_core::ChannelSnapshot {
+        self.data.lock().expect("锁没中毒").clone()
     }
 
     /// 库里的名字，按 `(父级, 顺序)` 排好。
     #[must_use]
     pub fn names(&self) -> Vec<(u32, u32, String)> {
-        let mut rows = self.rows();
+        let mut rows = self.snapshot().rows;
         rows.sort_by_key(|row| (row.parent_id, row.position, row.channel_id));
         rows.into_iter()
             .map(|row| (row.parent_id, row.position, row.name))
@@ -188,12 +190,12 @@ impl MemTree {
 }
 
 impl server_core::ChannelStore for MemTree {
-    fn load(&self) -> Result<Vec<server_core::ChannelRow>, String> {
-        Ok(self.rows())
+    fn load(&self) -> Result<server_core::ChannelSnapshot, String> {
+        Ok(self.snapshot())
     }
 
-    fn save(&self, rows: &[server_core::ChannelRow]) -> Result<(), String> {
-        *self.rows.lock().expect("锁没中毒") = rows.to_vec();
+    fn save(&self, snapshot: &server_core::ChannelSnapshot) -> Result<(), String> {
+        *self.data.lock().expect("锁没中毒") = snapshot.clone();
         Ok(())
     }
 }
@@ -203,16 +205,16 @@ impl server_core::ChannelStore for MemTree {
 pub struct BrokenTree;
 
 impl server_core::ChannelStore for BrokenTree {
-    fn load(&self) -> Result<Vec<server_core::ChannelRow>, String> {
-        Ok(Vec::new())
+    fn load(&self) -> Result<server_core::ChannelSnapshot, String> {
+        Ok(server_core::ChannelSnapshot::default())
     }
 
-    fn save(&self, _rows: &[server_core::ChannelRow]) -> Result<(), String> {
+    fn save(&self, _: &server_core::ChannelSnapshot) -> Result<(), String> {
         Err("磁盘满了".to_owned())
     }
 }
 
-fn hello() -> ControlMessage {
+fn hello(caps: u64) -> ControlMessage {
     ControlMessage {
         protocol: 1,
         request_id: 1,
@@ -222,7 +224,7 @@ fn hello() -> ControlMessage {
             client_version: "test".to_owned(),
             platform: "windows".to_owned(),
             device_id: String::new(),
-            caps: 0,
+            caps,
         })),
     }
 }
@@ -254,6 +256,16 @@ pub fn sent_messages(actions: &[Action]) -> Vec<(SessionId, &ControlMessage)> {
 
 /// 建会话 + 握手 + 认证，但**不**绑定 UDP（联调测试要绑到真实 socket 上）。
 pub fn connect(server: &mut Server, user: &str, password: &str, token_seed: u8) -> Connected {
+    connect_with_caps(server, user, password, token_seed, 0)
+}
+
+pub fn connect_with_caps(
+    server: &mut Server,
+    user: &str,
+    password: &str,
+    token_seed: u8,
+    caps: u64,
+) -> Connected {
     let exporter = [token_seed; 64];
     let voice_token = [token_seed; 16];
     let id = server
@@ -261,7 +273,7 @@ pub fn connect(server: &mut Server, user: &str, password: &str, token_seed: u8) 
         .expect("会话已满");
     assert!(server.install_keys(id, &exporter), "会话刚建好就该在");
 
-    server.handle_control(id, hello(), NOW);
+    server.handle_control(id, hello(caps), NOW);
     let actions = server.handle_control(id, auth(user, password), NOW);
     assert!(
         actions.iter().any(|a| matches!(

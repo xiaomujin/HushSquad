@@ -21,6 +21,9 @@
 //! v1 的 `ReceivePath` 只认**一个** `sender`，多个发送方就建多个实例、各自一条 `pcm` 环，
 //! 混音在 P4-5 做。这样「按人音量/静音/独听」才有地方挂——它们是混音**前**的独立增益。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::codec::MAX_PACKET_BYTES;
@@ -69,29 +72,109 @@ impl IncomingPacket {
     }
 }
 
-/// 网络线程侧：把包塞进环。
+// 128 positions bound both memory and the late-arrival correction window.
+#[derive(Default)]
+struct Ingress {
+    highest: Option<u16>,
+    seen: u128,
+    span: u32,
+    advanced: u64,
+    lost: u64,
+    received: u64,
+    dropped_full: u64,
+    independent_clock: bool,
+}
+
+impl Ingress {
+    fn note_seq(&mut self, seq: u16, voice: bool) {
+        let Some(highest) = self.highest else {
+            self.highest = Some(seq);
+            self.seen = 1;
+            self.span = 1;
+            return;
+        };
+        let ahead = seq.wrapping_sub(highest);
+        if ahead != 0 && ahead < 0x8000 {
+            self.highest = Some(seq);
+            self.advanced += u64::from(ahead);
+            self.seen = self.seen.checked_shl(u32::from(ahead)).unwrap_or(0);
+            self.span = (self.span + u32::from(ahead)).min(u128::BITS);
+            if voice {
+                self.lost += u64::from(ahead - 1);
+                self.seen |= 1;
+            } else {
+                // 旧端保活之前的未知区间可能是静默，跳过该区间的丢包估计。
+                self.seen |= !u128::MAX.checked_shl(u32::from(ahead)).unwrap_or(0);
+            }
+        } else {
+            let behind = u32::from(highest.wrapping_sub(seq));
+            if behind < self.span {
+                let bit = 1_u128 << behind;
+                if self.seen & bit == 0 {
+                    self.seen |= bit;
+                    self.lost -= 1;
+                }
+            }
+        }
+    }
+}
+
+fn ingress_lock(state: &Mutex<Ingress>) -> MutexGuard<'_, Ingress> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 网络线程侧：记录到达情况，再把包塞进环。
 pub struct PacketSender {
     producer: Producer<IncomingPacket>,
+    ingress: Arc<Mutex<Ingress>>,
+    sender: u32,
 }
 
 impl PacketSender {
-    /// 投递一个包。环满时返回 `false`（丢包由调用方计数，不阻塞、不分配）。
+    /// 投递一个使用传统序列号的包。环满时返回 `false` 并计入本地丢弃。
     pub fn send(&mut self, packet: IncomingPacket) -> bool {
-        self.producer.push(packet).is_ok()
+        self.send_with_media_clock(packet, false)
+    }
+
+    /// 投递语音，调用方须先将独立媒体时间戳转成 [`IncomingPacket::seq`]。
+    /// 状态仅由网络侧使用，音频回调不访问此锁。
+    pub fn send_with_media_clock(
+        &mut self,
+        packet: IncomingPacket,
+        independent_clock: bool,
+    ) -> bool {
+        if packet.sender != self.sender {
+            return self.producer.push(packet).is_ok();
+        }
+        let mut ingress = ingress_lock(&self.ingress);
+        ingress.independent_clock = independent_clock;
+        ingress.note_seq(packet.seq, true);
+        ingress.received += 1;
+        if self.producer.push(packet).is_err() {
+            ingress.dropped_full += 1;
+            return false;
+        }
+        true
     }
 }
 
 /// 接收路径统计（工作线程侧）。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReceiveStats {
-    /// 入队成功的包数。
+    /// 交给本接收路径的语音包数，包括因本地环满而丢弃的包。
+    pub packets_received: u64,
+    /// 入抖动缓冲成功的包数。
     pub packets_in: u64,
-    /// 抖动缓冲**拒收**的包数（时间戳跳变越界、或 neteq 内部缓冲满）。
-    ///
-    /// 注意：包环满导致丢弃发生在发送侧，由 [`PacketSender::send`] 返回 `false` 上报。
+    /// 入站包环已满而丢弃的包数。
+    pub packets_dropped_full: u64,
+    /// 抖动缓冲拒收的包数。
     pub packets_rejected: u64,
-    /// 从序列号空洞**推断**出来的丢包数（网络丢的，不是我们丢的）。
+    /// 媒体序号空洞推断出的丢包数。最近 128 个序号内的重排序会修正此值。
     pub packets_lost: u64,
+    /// PCM 消费端取不到完整帧的次数。无设备时指客户端的 PCM 消费端。
+    pub pcm_underruns: u64,
     /// 抖动缓冲解码出的帧数。
     pub frames_decoded: u64,
     /// 抖动缓冲没给出帧（空缓冲 / 错误）的次数。
@@ -105,7 +188,7 @@ pub struct ReceiveStats {
 /// 音频回调侧：只从环里取 PCM，零分配。
 pub struct PcmReceiver {
     consumer: Consumer<f32>,
-    underruns: u64,
+    underruns: Arc<AtomicU64>,
 }
 
 impl PcmReceiver {
@@ -129,14 +212,14 @@ impl PcmReceiver {
         for sample in out.iter_mut().skip(filled) {
             *sample = 0.0;
         }
-        self.underruns += 1;
+        self.underruns.fetch_add(1, Ordering::Relaxed);
         false
     }
 
     /// 下溢次数。
     #[must_use]
     pub fn underruns(&self) -> u64 {
-        self.underruns
+        self.underruns.load(Ordering::Relaxed)
     }
 }
 
@@ -149,8 +232,9 @@ pub struct ReceivePath {
     /// 漂移补偿（P4-6）。默认开启：没有它，±100 ppm 就会把缓冲推出预算（C-30/C-31）。
     drift: DriftControl,
     stats: ReceiveStats,
-    /// 下一个期望的序列号（`None` = 还没收到第一个包）。用来把网络丢包变成可见的数字。
-    next_expected: Option<u16>,
+    ingress: Arc<Mutex<Ingress>>,
+    prev_advance: u64,
+    pcm_underruns: Arc<AtomicU64>,
 }
 
 impl ReceivePath {
@@ -166,8 +250,14 @@ impl ReceivePath {
         let buffer = JitterBuffer::new().map_err(|e| format!("构造抖动缓冲失败：{e}"))?;
         let (producer, packets) = RingBuffer::new(packet_capacity);
         let (pcm, consumer) = RingBuffer::new(pcm_frames * FRAME_SAMPLES);
+        let ingress = Arc::new(Mutex::new(Ingress::default()));
+        let pcm_underruns = Arc::new(AtomicU64::new(0));
         Ok((
-            PacketSender { producer },
+            PacketSender {
+                producer,
+                ingress: Arc::clone(&ingress),
+                sender,
+            },
             Self {
                 sender,
                 packets,
@@ -178,11 +268,13 @@ impl ReceivePath {
                 // 预算（C-30/C-31）。
                 drift: DriftControl::new(DriftConfig::default()),
                 stats: ReceiveStats::default(),
-                next_expected: None,
+                ingress,
+                prev_advance: 0,
+                pcm_underruns: Arc::clone(&pcm_underruns),
             },
             PcmReceiver {
                 consumer,
-                underruns: 0,
+                underruns: pcm_underruns,
             },
         ))
     }
@@ -195,7 +287,6 @@ impl ReceivePath {
             if packet.sender != self.sender {
                 continue;
             }
-            self.note_seq(packet.seq);
             if self
                 .buffer
                 .push(packet.seq, packet.timestamp, packet.as_slice())
@@ -206,6 +297,9 @@ impl ReceivePath {
                 self.stats.packets_rejected += 1;
             }
         }
+        let advance = ingress_lock(&self.ingress).advanced;
+        self.drift.note_seq_advance(advance - self.prev_advance);
+        self.prev_advance = advance;
 
         // 漂移补偿（P4-6）：先看抖动缓冲有多深，决定本 tick 拉几帧。
         let plan = self.drift.begin_tick(self.buffer.stats().packets_queued);
@@ -241,62 +335,34 @@ impl ReceivePath {
         // 丢/补样本（可能补，所以输出缓冲要比两帧再宽一点）。
         let mut shaped = [0.0_f32; MAX_OUTPUT_SAMPLES];
         let len = self.drift.process(&staging[..staged], &mut shaped);
-        for sample in &shaped[..len] {
-            // 环满 = 音频侧没跟上，丢掉最旧的写法会把时序搞乱；这里直接丢新样本并计数。
+        for (index, sample) in shaped[..len].iter().enumerate() {
+            // 环满时丢弃余下的全部新样本，保留已经排队的 PCM 时序。
             if self.pcm.push(*sample).is_err() {
-                self.stats.samples_dropped_full += 1;
+                self.stats.samples_dropped_full += (len - index) as u64;
                 break;
             }
         }
     }
 
-    /// 用序列号空洞把网络丢包数出来。
-    ///
-    /// 只处理 16 位回绕下的前向空洞：序号往回走（迟到、重复、重排后到）不计丢失——
-    /// 那些包 NetEQ 自己会按序号丢弃或重排，我们不该重复记一遍。
-    fn note_seq(&mut self, seq: u16) {
-        self.note_seq_inner(seq, true);
-    }
-
-    /// 收到一个「我这边没在说话」的保活标记（对方门控关着时每 200 ms 一个）。
-    ///
-    /// 它占了一个序号但**没有音频**，所以只把 `next_expected` 推过去、不计丢包。
-    /// 不做这件事的话，语音激活会把对方的每一段静默都变成几十个「丢包」，
-    /// 界面上那个数字立刻变成假数——而丢包率是这个项目里最不该说谎的数字。
-    ///
-    /// 漂移前馈照样记这一跳：那 20 个包**确实存在过**，只是没发。这样「发包节奏」
-    /// 的估计不会被门控打乱（否则门控一开一关，pacing 就会抖出几千 ppm）。
+    /// 旧发送端的保活标记占用其包序号，独立时钟发送端的标记只用于显示静默。
     pub fn note_keepalive(&mut self, seq: u16) {
-        self.note_seq_inner(seq, false);
-    }
-
-    fn note_seq_inner(&mut self, seq: u16, count_loss: bool) {
-        // 前向推进量（包）：空洞也算，重复/重排/迟到算 0。这就是漂移前馈的输入——
-        // 「一段时间里序号总共走了多少包」对抖动和丢包都免疫（见 `DriftControl::note_seq_advance`）。
-        let mut advance = 0_u64;
-        match self.next_expected {
-            None => self.next_expected = Some(seq.wrapping_add(1)),
-            Some(expected) => {
-                let ahead = seq.wrapping_sub(expected);
-                if ahead == 0 {
-                    advance = 1;
-                    self.next_expected = Some(expected.wrapping_add(1));
-                } else if ahead < 0x8000 {
-                    advance = u64::from(ahead) + 1;
-                    if count_loss {
-                        self.stats.packets_lost += u64::from(ahead);
-                    }
-                    self.next_expected = Some(seq.wrapping_add(1));
-                }
-            }
+        let mut ingress = ingress_lock(&self.ingress);
+        if !ingress.independent_clock {
+            ingress.note_seq(seq, false);
         }
-        self.drift.note_seq_advance(advance);
     }
 
     /// 统计。
     #[must_use]
     pub fn stats(&self) -> ReceiveStats {
-        self.stats
+        let ingress = ingress_lock(&self.ingress);
+        ReceiveStats {
+            packets_received: ingress.received,
+            packets_dropped_full: ingress.dropped_full,
+            packets_lost: ingress.lost,
+            pcm_underruns: self.pcm_underruns.load(Ordering::Relaxed),
+            ..self.stats
+        }
     }
 
     /// 抖动缓冲当前深度（毫秒）。
@@ -444,6 +510,52 @@ mod tests {
         assert!(tx.send(packet));
         assert!(tx.send(packet));
         assert!(!tx.send(packet), "环满应当返回 false");
+    }
+
+    #[test]
+    fn packet_ring_and_device_starvation_are_separate_from_network_loss() {
+        let (mut tx, mut path, mut pcm) = ReceivePath::new(SENDER, 2, 1).unwrap();
+        path.set_drift_config(DriftConfig {
+            enabled: false,
+            ..DriftConfig::default()
+        });
+        let mut frame = [0.0; FRAME_SAMPLES];
+        assert!(!pcm.pull_frame(&mut frame));
+        let mut codec = OpusCodec::with_defaults().unwrap();
+        let payload = encode(&mut codec, 0);
+        let packet = |seq| IncomingPacket::new(SENDER, seq, u32::from(seq) * 480, &payload);
+        assert!(tx.send(packet(0)));
+        assert!(tx.send(packet(1)));
+        assert!(!tx.send(packet(2)));
+        path.tick();
+        assert!(tx.send(packet(3)));
+        path.tick();
+
+        let stats = path.stats();
+        assert_eq!(stats.packets_received, 4);
+        assert_eq!(stats.packets_in, 3);
+        assert_eq!(stats.packets_dropped_full, 1);
+        assert_eq!(stats.packets_lost, 0);
+        assert_eq!(stats.samples_dropped_full, FRAME_SAMPLES as u64);
+        assert_eq!(stats.pcm_underruns, 1);
+    }
+
+    #[test]
+    fn independent_keepalives_leave_media_loss_and_reordering_intact() {
+        let (mut tx, mut path, _pcm) = ReceivePath::new(SENDER, 8, 8).unwrap();
+        let mut codec = OpusCodec::with_defaults().unwrap();
+        let payload = encode(&mut codec, 0);
+        let packet = |seq| IncomingPacket::new(SENDER, seq, 1 + u32::from(seq) * 480, &payload);
+
+        assert!(tx.send_with_media_clock(packet(0), true));
+        path.note_keepalive(200);
+        assert!(tx.send_with_media_clock(packet(2), true));
+        assert_eq!(path.stats().packets_lost, 1);
+        assert!(tx.send_with_media_clock(packet(1), true));
+        assert!(tx.send_with_media_clock(packet(3), true));
+        path.tick();
+        assert_eq!(path.stats().packets_lost, 0);
+        assert_eq!(path.stats().packets_in, 4);
     }
 
     #[test]

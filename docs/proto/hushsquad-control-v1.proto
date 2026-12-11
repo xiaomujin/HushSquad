@@ -1,4 +1,4 @@
-// HushSquad 控制面协议 v1 —— 草案，未实现，仅供评审
+// HushSquad 控制面协议 v1
 // 配套文档：docs/协议草案-v0.1.md
 // 编码：protobuf proto3；传输：TLS 1.3 over TCP，ALPN hushsquad/1
 // 帧格式：u32 BE 长度前缀 + ControlMessage 序列化字节；单帧上限 64 KiB
@@ -21,11 +21,13 @@ message ControlMessage {
     ChannelAdded     channel_added     = 21;
     ChannelRemoved   channel_removed   = 22;
     ChannelUpdated   channel_updated   = 23;
+    ChannelSyncPart  channel_sync_part = 24;
     // 25-28：频道结构的写操作（P7-2）。需要 PERM_CREATE_CHANNEL / PERM_MANAGE_CHANNEL。
     CreateChannel    create_channel    = 25;
     UpdateChannel    update_channel    = 26;
     MoveChannel      move_channel      = 27;
     DeleteChannel    delete_channel    = 28;
+    ChannelEditResult channel_edit_result = 29;
     JoinChannel      join_channel      = 30;
     LeaveChannel     leave_channel     = 31;
     UserJoined       user_joined       = 40;
@@ -48,6 +50,8 @@ message ControlMessage {
     UserList         user_list         = 114;
     SetUserPerms     set_user_perms    = 115;
     PermsChanged     perms_changed     = 116;
+    ListUsersPage    list_users_page   = 117;
+    UserListPage     user_list_page    = 118;
     // 100-199 预留：文本聊天、文件传输、管理面板
     // 200-255 预留：扩展能力，需在 caps 位图中声明
   }
@@ -72,6 +76,8 @@ enum Caps {
   CAPS_LISTEN_MULTI    = 4;  // 支持多频道监听
   CAPS_WHISPER         = 8;  // 支持定向语音
   CAPS_STATS           = 16; // 支持服务器 1 Hz 统计
+  CAPS_CONTROL_PAGING  = 32; // 频道快照分块及账号列表分页
+  CAPS_CHANNEL_EDIT_RESULTS = 64; // 频道编辑回执
 }
 
 message ServerHello {
@@ -182,6 +188,13 @@ message ChannelSync {
   uint32 self_channel_id = 3;
 }
 
+// CAPS_CONTROL_PAGING。各分块从 0 连续编号，同一条有序控制流中连续发送。
+message ChannelSyncPart {
+  uint32 index = 1;
+  bool last = 2;
+  ChannelSync snapshot = 3;
+}
+
 message ChannelAdded   { ChannelState channel = 1; }
 message ChannelRemoved { uint32 channel_id = 1; }
 message ChannelUpdated { ChannelState channel = 1; }
@@ -222,6 +235,9 @@ message MoveChannel {
 // 删除频道（连同子树）。需要 PERM_MANAGE_CHANNEL。
 // 频道里有人就拒绝 —— 静默把人挪走是权限系统里最容易挨骂的行为。
 message DeleteChannel { uint32 channel_id = 1; }
+
+// CAPS_CHANNEL_EDIT_RESULTS。成功回执沿用请求 ID，失败使用 Error。
+message ChannelEditResult {}
 
 message JoinChannel  { uint32 channel_id = 1; string password = 2; }
 message LeaveChannel { }
@@ -283,6 +299,16 @@ message UserEntry {
 
 message UserList {
   repeated UserEntry users = 1;
+}
+
+// CAPS_CONTROL_PAGING。按递增账号 ID 读取，0 表示从头开始。
+message ListUsersPage {
+  uint32 after_user_id = 1;
+}
+
+message UserListPage {
+  repeated UserEntry users = 1;
+  uint32 next_after_user_id = 2; // 0 表示最后一页
 }
 
 // 改某个账号的权限位。需要 PERM_ADMIN，且授予的位必须是自己的子集（防提权）。

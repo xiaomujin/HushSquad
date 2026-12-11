@@ -96,6 +96,82 @@ pub struct MemberView {
     pub speaking: bool,
 }
 
+/// 本次会话实际打开的设备与格式。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AudioStreamView {
+    /// 实际设备名。
+    pub name: String,
+    /// 实际采样率（Hz）。
+    pub sample_rate: u32,
+    /// 实际声道数。
+    pub channels: u16,
+}
+
+/// 一路设备流失效的原因。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AudioFaultView {
+    /// 音频后端给出的错误类别。
+    pub kind: String,
+    /// 完整错误描述。
+    pub message: String,
+}
+
+impl AudioFaultView {
+    /// 将需要重开流的事件转换成会话状态。
+    #[must_use]
+    pub fn from_event(event: &audio_io::StreamEvent) -> Option<Self> {
+        match event {
+            audio_io::StreamEvent::Fatal { kind, message } => Some(Self {
+                kind: kind.clone(),
+                message: message.clone(),
+            }),
+            audio_io::StreamEvent::Warning { .. } => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::AudioFaultView;
+    use audio_io::StreamEvent;
+
+    #[test]
+    fn reports_fatal_stream_events_in_the_session_snapshot() {
+        let warning = StreamEvent::Warning {
+            kind: "xrun".to_owned(),
+            message: "回调短时欠载".to_owned(),
+        };
+        assert_eq!(AudioFaultView::from_event(&warning), None);
+
+        let fatal = StreamEvent::Fatal {
+            kind: "stalled".to_owned(),
+            message: "回调已停滞".to_owned(),
+        };
+        assert_eq!(
+            AudioFaultView::from_event(&fatal),
+            Some(AudioFaultView {
+                kind: "stalled".to_owned(),
+                message: "回调已停滞".to_owned(),
+            })
+        );
+    }
+}
+
+/// 本次会话的音频状态。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct AudioView {
+    /// 实际打开的麦克风。
+    pub input: Option<AudioStreamView>,
+    /// 实际打开的扬声器。
+    pub output: Option<AudioStreamView>,
+    /// 采集端实际启动的处理链。
+    pub chain: Option<String>,
+    /// 采集流故障。
+    pub input_fault: Option<AudioFaultView>,
+    /// 播放流故障。
+    pub output_fault: Option<AudioFaultView>,
+}
+
 /// 低频状态快照。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct StateView {
@@ -114,6 +190,10 @@ pub struct StateView {
     pub muted: bool,
     /// 自己闭听（不听别人）。
     pub deafened: bool,
+    /// 本次会话的设备、处理档与流故障。
+    pub audio: AudioView,
+    /// 未单独设置人数时，频道采用的服务器默认上限。
+    pub default_channel_users: u32,
     /// 频道树（扁平表，前端按 `parent` 拼树）。
     pub channels: Vec<ChannelView>,
     /// 成员表。
@@ -167,8 +247,12 @@ pub struct NetView {
     pub jitter_target_ms: u32,
     /// 抖动缓冲的允许上限。
     pub jitter_max_ms: u32,
-    /// 序列号空洞推断出的丢包数（含打点包占用的序号）。
+    /// 媒体序号推断的网络丢包数。
     pub loss: u64,
+    /// 入站包环满时本地丢弃的包数。
+    pub ring_drops: u64,
+    /// PCM 环满时本地丢弃的样本数。
+    pub pcm_dropped_samples: u64,
     /// 语音面 RTT 的 p50（ms）。
     pub rtt_p50_ms: f32,
     /// 语音面 RTT 的 p95（ms）。
@@ -181,12 +265,51 @@ pub struct NetView {
     pub tick_hz: f32,
 }
 
+/// 提交给服务器的频道编辑参数。
+#[derive(Debug)]
+pub enum ChannelEdit {
+    /// 新建频道。
+    Create {
+        /// 父级 ID，0 表示根。
+        parent_id: u32,
+        /// 频道名。
+        name: String,
+        /// 频道标志。
+        flags: u64,
+        /// 人数上限，0 表示使用服务器默认值。
+        max_users: u32,
+    },
+    /// 更新指定字段。
+    Update {
+        /// 频道 ID。
+        channel_id: u32,
+        /// 新名字。
+        name: Option<String>,
+        /// 新人数上限。
+        max_users: Option<u32>,
+        /// 新标志。
+        flags: Option<u64>,
+    },
+    /// 移动频道。
+    Move {
+        /// 频道 ID。
+        channel_id: u32,
+        /// 目标父级 ID。
+        parent_id: u32,
+        /// 目标同级位置。
+        position: u32,
+    },
+    /// 删除频道及其子树。
+    Delete {
+        /// 频道 ID。
+        channel_id: u32,
+    },
+}
+
 /// 外壳 → 会话的指令。
 ///
 /// 会话每个 tick（10 ms）拉一次，所以指令延迟上限就是一个 tick。
-///
-/// 注意它**不是** `Copy`：踢人要带一段原因文本。这个类型不热——每个 tick 最多几条。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Command {
     /// 进某个频道。
     JoinChannel(u32),
@@ -240,41 +363,12 @@ pub enum Command {
         /// 新的权限位图。
         perms: u64,
     },
-    /// 新建频道（需要 `CREATE_CHANNEL`）。
-    CreateChannel {
-        /// 父频道；0 表示根。
-        parent_id: u32,
-        /// 名字（服务器会去首尾空白、查重）。
-        name: String,
-        /// 位标志（8 = 分组容器）。
-        flags: u64,
-        /// 人数上限；0 表示用服务器默认。
-        max_users: u32,
-    },
-    /// 改名 / 人数上限 / 标志位（需要 `MANAGE_CHANNEL`）。`None` 表示不改这一项。
-    UpdateChannel {
-        /// 频道 id。
-        channel_id: u32,
-        /// 新名字。
-        name: Option<String>,
-        /// 新的人数上限。
-        max_users: Option<u32>,
-        /// 新的位标志。
-        flags: Option<u64>,
-    },
-    /// 把频道移到另一个父级的第 `position` 位（需要 `MANAGE_CHANNEL`）。
-    MoveChannel {
-        /// 频道 id。
-        channel_id: u32,
-        /// 目标父频道；0 表示根。
-        parent_id: u32,
-        /// 同级下标（由前端算好）。
-        position: u32,
-    },
-    /// 删除频道（连同子树，需要 `MANAGE_CHANNEL`）。
-    DeleteChannel {
-        /// 频道 id。
-        channel_id: u32,
+    /// 等待服务器确认的频道编辑。
+    ChannelEdit {
+        /// 提交时的完整操作。
+        edit: ChannelEdit,
+        /// 同一控制请求的结果。
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     /// 调某个人的本机音量 / 静音 / 独听。
     SetUser {

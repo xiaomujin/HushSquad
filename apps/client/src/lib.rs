@@ -27,13 +27,18 @@
 
 pub mod app;
 pub mod audio;
+mod cancellation;
+mod channel_edit;
 pub mod config;
+mod connection;
 pub mod control;
 pub mod host;
 pub mod local;
+mod receive_track;
 pub mod timer;
 pub mod voice;
 
-pub use app::{App, PeerSummary, Summary, run, run_with};
+pub use app::{App, PeerSummary, Summary, run, run_with, run_with_cancellation};
+pub use cancellation::Cancellation;
 pub use config::Config;
 pub use host::{Command, Host, MetersView, NetView, Phase, StateView, VoiceMode};

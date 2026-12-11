@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use audio_core::receive::{IncomingPacket, ReceivePath};
 use audio_core::{
-    AudioCodec, FRAME_SAMPLES, Frame, MAX_PACKET_BYTES, MAX_TRACKS, Mixer, OpusCodec, TrackSettings,
+    AudioCodec, FRAME_SAMPLES, Frame, MAX_PACKET_BYTES, MAX_TRACKS, Mixer, OpusCodec,
+    TrackSettings, TrackSource,
 };
 
 use testkit::alloc;
@@ -93,6 +94,41 @@ fn eight_real_tracks_mix_without_allocating_on_the_audio_side() {
     assert!(peak > 0.1, "8 路都接了却没混出声音（峰值 {peak}）");
     assert_eq!(underruns, 0, "稳定后不该有缺帧");
     assert!(peak < 1.0, "8 路各 0.05 不该削波，峰值却到了 {peak}");
+}
+
+#[test]
+fn replacing_and_removing_tracks_defers_releases_to_the_control_thread() {
+    struct ConstantSource(f32);
+
+    impl TrackSource for ConstantSource {
+        fn pull_frame(&mut self, frame: &mut Frame) -> bool {
+            frame.fill(self.0);
+            true
+        }
+    }
+
+    let (mut mixer, control) = Mixer::new();
+    let mut output = [0.0; FRAME_SAMPLES];
+    control
+        .add_track(0, Box::new(ConstantSource(0.25)))
+        .unwrap();
+    mixer.mix(&mut output);
+
+    control.add_track(0, Box::new(ConstantSource(0.5))).unwrap();
+    control.remove_track(0).unwrap();
+    let allocations_before = alloc::count();
+    let deallocations_before = alloc::count_deallocations();
+    let stats = mixer.mix(&mut output);
+    let allocations_after = alloc::count();
+    let deallocations_after = alloc::count_deallocations();
+    assert_eq!(stats.tracks, 0);
+    assert_eq!(allocations_after - allocations_before, 0);
+    assert_eq!(deallocations_after - deallocations_before, 0);
+
+    let retired = control.reclaim_retired();
+    let reclaimed_deallocations = alloc::count_deallocations() - deallocations_after;
+    assert_eq!(retired, 2);
+    assert!(reclaimed_deallocations >= 2);
 }
 
 #[test]

@@ -11,12 +11,13 @@
 //! - 有意改动 DSP 后，重新生成：`cargo run -p testkit -- baseline --out testdata/baseline.json`
 //! - 平时由 `crates/testkit/tests/baseline.rs` 自动比对，超差即失败。
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::run::{parse_codec, run_samples};
-use crate::{report, wav};
+use crate::synth;
 
 /// 基线覆盖的素材（`testdata/synthetic/` 下的文件）。
 pub const MATERIALS: [&str; 6] = ["clean", "babble", "fan", "keyboard", "chair", "noise_only"];
@@ -82,18 +83,39 @@ pub fn default_root() -> std::path::PathBuf {
         .join(crate::SYNTHETIC_DIR)
 }
 
-/// 跑一遍全部用例，产出基线。
+/// 从指定 WAV 目录采集基线，便于校验磁盘素材。
 pub fn collect(root: &Path) -> Result<Baseline, String> {
+    collect_with(|material| {
+        crate::wav::read_mono_f32(&root.join(format!("{material}_48k_mono.wav")))
+    })
+}
+
+/// 生成固定种子的默认素材并采集基线，无需提前写 WAV 文件。
+pub fn collect_synthetic() -> Result<Baseline, String> {
+    collect_with(|material| synth::fixture(material).ok_or_else(|| format!("未知素材 {material}")))
+}
+
+fn collect_with(load: impl Fn(&str) -> Result<Vec<f32>, String>) -> Result<Baseline, String> {
+    const SAMPLES: usize = FRAMES * audio_core::FRAME_SAMPLES;
     let codec = parse_codec("opus:10ms:32k")?;
     let mut cases = Vec::with_capacity(MATERIALS.len() * CHAINS.len());
     for material in MATERIALS {
-        let path = root.join(format!("{material}_48k_mono.wav"));
-        let samples = wav::read_mono_f32(&path)?;
-        let take = (FRAMES * audio_core::FRAME_SAMPLES).min(samples.len());
-        let slice = &samples[..take];
+        let samples = load(material)?;
+        let slice = samples.get(..SAMPLES).ok_or_else(|| {
+            format!(
+                "素材 {material} 只有 {} 个样本，需要 {FRAMES} 帧（{SAMPLES} 个样本）",
+                samples.len()
+            )
+        })?;
+        if !slice.iter().all(|sample| sample.is_finite()) {
+            return Err(format!("素材 {material} 含非有限样本"));
+        }
         for chain in CHAINS {
             let desc = audio_core::ChainDesc::parse(chain).map_err(|e| e.to_string())?;
             let outcome = run_samples(slice, &desc, codec, 0)?;
+            if outcome.report.frames != FRAMES || outcome.samples.len() != SAMPLES {
+                return Err(format!("{material}/{chain} 未完整处理 {FRAMES} 帧"));
+            }
             cases.push(Case {
                 material: (*material).to_owned(),
                 chain: (*chain).to_owned(),
@@ -105,11 +127,17 @@ pub fn collect(root: &Path) -> Result<Baseline, String> {
             });
         }
     }
-    Ok(Baseline {
+    let baseline = Baseline {
         version: VERSION,
         frames: FRAMES,
         cases,
-    })
+    };
+    let mut violations = Vec::new();
+    validate(&baseline, "本次采集", &mut violations);
+    if let Some(violation) = violations.first() {
+        return Err(violation.to_string());
+    }
+    Ok(baseline)
 }
 
 /// 一条超差。
@@ -144,36 +172,82 @@ pub const TOL_PACKET_BYTES: f64 = 0.03;
 /// VAD 均值允许 ±0.02。
 pub const TOL_VAD: f64 = 0.02;
 
-/// 比对基线，返回全部超差项（空 = 通过）。
+fn validate(baseline: &Baseline, source: &str, violations: &mut Vec<Violation>) {
+    let mut add = |case: &str, metric, expected, actual| {
+        violations.push(Violation {
+            case: format!("{source}/{case}"),
+            metric,
+            expected,
+            actual,
+            tolerance: 0.0,
+        });
+    };
+    if baseline.version != VERSION {
+        add(
+            "文件",
+            "version",
+            f64::from(VERSION),
+            f64::from(baseline.version),
+        );
+    }
+    if baseline.frames != FRAMES {
+        add("文件", "frames", FRAMES as f64, baseline.frames as f64);
+    }
+    let mut seen = BTreeSet::new();
+    for case in &baseline.cases {
+        let material = case.material.as_str();
+        let chain = case.chain.as_str();
+        let key = format!("{material}/{chain}");
+        if !MATERIALS.contains(&material) || !CHAINS.contains(&chain) {
+            add(&key, "unexpected", 0.0, 1.0);
+        }
+        if !seen.insert((material, chain)) {
+            add(&key, "duplicate", 1.0, 2.0);
+        }
+        for (metric, value) in [
+            ("rms_dbfs", case.rms_dbfs),
+            ("packet_bytes_mean", case.packet_bytes_mean),
+            ("vad_mean", case.vad_mean),
+            ("algorithm_ms", case.algorithm_ms),
+        ] {
+            if !value.is_finite() {
+                add(&key, metric, 0.0, value);
+            }
+        }
+        if case.allocations_in_hot_path != 0 {
+            add(
+                &key,
+                "allocations_in_hot_path",
+                0.0,
+                case.allocations_in_hot_path as f64,
+            );
+        }
+    }
+    for material in MATERIALS {
+        for chain in CHAINS {
+            if !seen.contains(&(material, chain)) {
+                add(&format!("{material}/{chain}"), "missing", 1.0, 0.0);
+            }
+        }
+    }
+}
+
+/// 比对基线，返回格式错误及超差项（空 = 通过）。
 #[must_use]
 pub fn compare(baseline: &Baseline, current: &Baseline) -> Vec<Violation> {
     let mut violations = Vec::new();
-    if baseline.version != current.version {
-        violations.push(Violation {
-            case: "基线文件".to_owned(),
-            metric: "version",
-            expected: f64::from(baseline.version),
-            actual: f64::from(current.version),
-            tolerance: 0.0,
-        });
+    validate(baseline, "基线", &mut violations);
+    validate(current, "本次采集", &mut violations);
+    if !violations.is_empty() {
         return violations;
     }
     for expected in &baseline.cases {
         let key = format!("{}/{}", expected.material, expected.chain);
-        let Some(actual) = current
+        let actual = current
             .cases
             .iter()
             .find(|c| c.material == expected.material && c.chain == expected.chain)
-        else {
-            violations.push(Violation {
-                case: key,
-                metric: "missing",
-                expected: 0.0,
-                actual: 0.0,
-                tolerance: 0.0,
-            });
-            continue;
-        };
+            .expect("已校验用例集合");
         let mut push = |metric: &'static str, expected: f64, actual: f64, tolerance: f64| {
             if (expected - actual).abs() > tolerance {
                 violations.push(Violation {
@@ -200,16 +274,6 @@ pub fn compare(baseline: &Baseline, current: &Baseline) -> Vec<Violation> {
             actual.algorithm_ms,
             0.0,
         );
-        // 分配次数必须为 0，且不允许「比基线更多」。
-        if actual.allocations_in_hot_path != 0 {
-            violations.push(Violation {
-                case: key.clone(),
-                metric: "allocations_in_hot_path",
-                expected: 0.0,
-                actual: actual.allocations_in_hot_path as f64,
-                tolerance: 0.0,
-            });
-        }
     }
     violations
 }
@@ -227,7 +291,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let current = collect(&default_root())?;
+    let current = collect_synthetic()?;
     if let Some(path) = out {
         let json = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
         std::fs::write(&path, json).map_err(|e| format!("写 {path} 失败：{e}"))?;
@@ -249,5 +313,13 @@ pub fn main(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(dead_code)]
-fn _report_type_check(_r: &report::Report) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_rejects_a_fixture_shorter_than_the_declared_duration() {
+        let result = collect_with(|_| Ok(vec![0.0; (FRAMES - 1) * audio_core::FRAME_SAMPLES]));
+        assert!(result.unwrap_err().contains("需要 300 帧"));
+    }
+}

@@ -9,7 +9,7 @@ use common::{BrokenTree, MemTree, connect, roles, send_control};
 use protocol::control::proto as pb;
 use protocol::control::proto::control_message::Kind;
 use server_core::channel::FLAG_CONTAINER;
-use server_core::{Action, Server};
+use server_core::{Action, ChannelSnapshot, Server, ServerConfig};
 
 /// 一条消息里的错误码（不是错误就返回 `None`）。
 fn error_code(actions: &[Action]) -> Option<u32> {
@@ -533,4 +533,214 @@ fn the_owner_and_an_admin_both_can_manage_the_tree() {
     let b = send_control(&mut server, bob.id, create(0, "管理员建的"), 11);
     assert_eq!(error_code(&b), None);
     assert_eq!(server.channels().len(), 2);
+}
+
+#[test]
+fn moving_a_channel_cannot_create_a_case_insensitive_duplicate() {
+    let (mut server, _) = roles();
+    let source = server.add_channel(0, "源分组");
+    let target = server.add_channel(0, "目标分组");
+    let moving = server.add_channel(source, "Lobby");
+    let existing = server.add_channel(target, "LOBBY");
+    let sibling = server.add_channel(target, "别的房间");
+    let tree = MemTree::empty();
+    server.set_channel_store(Box::new(tree.clone()));
+    server.persist_channels().unwrap();
+    let before = tree.snapshot();
+    let alice = connect(&mut server, "alice", "alice-pw", 1);
+    let rejected = send_control(
+        &mut server,
+        alice.id,
+        Kind::MoveChannel(pb::MoveChannel {
+            channel_id: moving,
+            parent_id: target,
+            position: 0,
+        }),
+        37,
+    );
+    assert_eq!(error_code(&rejected), Some(pb::ErrorCode::Conflict as u32));
+    assert_eq!(common::sent_messages(&rejected)[0].1.request_id, 37);
+    assert_eq!(server.children_of(source), vec![moving]);
+    assert_eq!(server.children_of(target), vec![existing, sibling]);
+    assert_eq!(tree.snapshot(), before);
+    assert_eq!(server.metrics().channel_changes, 0);
+}
+
+#[test]
+fn deleting_the_highest_channel_id_cannot_reuse_it_after_restore() {
+    let (mut server, _) = roles();
+    let store = MemTree::empty();
+    server.set_channel_store(Box::new(store.clone()));
+    let survivor = server.add_channel(0, "大厅");
+    let actor = connect(&mut server, "alice", "alice-pw", 1);
+    let add = send_control(&mut server, actor.id, create(0, "短期房间"), 10);
+    let removed = added_for(&add, actor.id as u32).unwrap().channel_id;
+    let delete = send_control(
+        &mut server,
+        actor.id,
+        Kind::DeleteChannel(pb::DeleteChannel {
+            channel_id: removed,
+        }),
+        11,
+    );
+    assert_eq!(error_code(&delete), None);
+    drop(server);
+    let mut restored = Server::new(ServerConfig::default());
+    restored.set_channel_store(Box::new(store.clone()));
+    assert_eq!(restored.restore_channels().unwrap(), 1);
+    assert!(restored.channel(survivor).is_some());
+    assert!(restored.channel(removed).is_none());
+    assert_eq!(store.snapshot().id_high_water, removed);
+    assert_eq!(restored.try_add_channel(0, "新房间"), Some(removed + 1));
+}
+
+#[test]
+fn exhausted_channel_ids_do_not_wrap_to_zero() {
+    let (mut server, _) = roles();
+    let mut snapshot = MemTree::with(&[(1, 0, "大厅", 0)]).snapshot();
+    snapshot.id_high_water = u32::MAX;
+    let store = MemTree::from_snapshot(snapshot.clone());
+    server.set_channel_store(Box::new(store.clone()));
+    assert_eq!(server.restore_channels().unwrap(), 1);
+    assert!(server.try_add_channel(0, "新房间").is_none());
+    let actor = connect(&mut server, "alice", "alice-pw", 1);
+    let rejected = send_control(&mut server, actor.id, create(0, "尝试新建"), 10);
+    assert_eq!(error_code(&rejected), Some(pb::ErrorCode::Internal as u32));
+    assert_eq!(server.children_of(0), vec![1]);
+    assert_eq!(store.snapshot(), snapshot);
+}
+
+#[test]
+fn legacy_limits_are_clamped_and_join_and_admin_move_share_the_same_cap() {
+    let (mut server, _) = roles();
+    let ChannelSnapshot {
+        mut rows,
+        id_high_water,
+    } = MemTree::with(&[(1, 0, "旧房间", 0)]).snapshot();
+    rows[0].max_users = 1024;
+    let store = MemTree::from_snapshot(ChannelSnapshot {
+        rows,
+        id_high_water,
+    });
+    server.set_channel_store(Box::new(store));
+    server.restore_channels().unwrap();
+    let actor = connect(&mut server, "alice", "alice-pw", 1);
+    let bob = connect(&mut server, "bob", "bob-pw", 2);
+    let carol = connect(&mut server, "carol", "carol-pw", 3);
+    let max = protocol::MAX_CHANNEL_USERS;
+    server
+        .channel_mut(1)
+        .unwrap()
+        .members
+        .extend(100..100 + max - 1);
+    let add_last_member = common::join_channel(&mut server, bob.id, 1);
+    let snapshot = common::sent_messages(&add_last_member)
+        .into_iter()
+        .find_map(|(id, msg)| match &msg.kind {
+            Some(Kind::ChannelUpdated(update)) if id == bob.id => update.channel.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(snapshot.max_users, max);
+    assert_eq!(server.channel(1).unwrap().members.len(), max as usize);
+    assert_eq!(
+        error_code(&common::join_channel(&mut server, carol.id, 1)),
+        Some(pb::ErrorCode::ChannelFull as u32)
+    );
+    for (user_id, expected) in [(2, None), (3, Some(pb::ErrorCode::ChannelFull as u32))] {
+        let reply = send_control(
+            &mut server,
+            actor.id,
+            Kind::MoveUser(pb::MoveUser {
+                user_id,
+                channel_id: 1,
+            }),
+            10,
+        );
+        assert_eq!(error_code(&reply), expected);
+    }
+    let rejected = send_control(
+        &mut server,
+        actor.id,
+        Kind::UpdateChannel(pb::UpdateChannel {
+            channel_id: 1,
+            max_users: Some(max + 1),
+            ..Default::default()
+        }),
+        11,
+    );
+    assert_eq!(
+        error_code(&rejected),
+        Some(pb::ErrorCode::InvalidArgument as u32)
+    );
+    assert_eq!(server.channel(1).unwrap().max_users, max);
+}
+
+#[test]
+fn negotiated_edit_receipts_follow_persistence_and_echo_the_request_id() {
+    let caps = protocol::caps::CHANNEL_EDIT_RESULTS;
+    let (mut server, _) = roles();
+    let store = MemTree::empty();
+    server.set_channel_store(Box::new(store.clone()));
+    let actor = common::connect_with_caps(&mut server, "alice", "alice-pw", 1, caps);
+    let observer = connect(&mut server, "carol", "carol-pw", 3);
+    let step = server.prepare_control(
+        actor.id,
+        protocol::ControlMessage {
+            protocol: protocol::PROTOCOL_VERSION,
+            request_id: 37,
+            kind: Some(create(0, "大厅")),
+        },
+        common::NOW,
+    );
+    assert!(store.snapshot().rows.is_empty());
+    let initial = common::sent_messages(&step.actions);
+    assert_eq!(initial.len(), 2);
+    assert!(
+        initial
+            .iter()
+            .all(|(_, msg)| msg.request_id == 0 && matches!(msg.kind, Some(Kind::ChannelAdded(_))))
+    );
+    let completion = server.finish_control(step.job.unwrap().run());
+    let receipts = common::sent_messages(&completion.actions);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].0, actor.id);
+    assert_eq!(receipts[0].1.request_id, 37);
+    assert!(matches!(
+        receipts[0].1.kind,
+        Some(Kind::ChannelEditResult(_))
+    ));
+    assert_eq!(store.snapshot().rows.len(), 1);
+    assert!(initial.iter().any(|(id, _)| *id == observer.id));
+
+    // 无库、空更新同样反馈成功。失败落盘只返回关联错误。
+    let room = server.children_of(0)[0];
+    let no_op = Kind::UpdateChannel(pb::UpdateChannel {
+        channel_id: room,
+        ..Default::default()
+    });
+    server.set_channel_store(Box::new(BrokenTree));
+    let failed = send_control(&mut server, actor.id, create(0, "这条不会落盘"), 38);
+    assert!(
+        common::sent_messages(&failed)
+            .iter()
+            .any(|(_, msg)| msg.request_id == 38 && matches!(msg.kind, Some(Kind::Error(_))))
+    );
+    assert!(
+        common::sent_messages(&failed)
+            .iter()
+            .all(|(_, msg)| !matches!(msg.kind, Some(Kind::ChannelEditResult(_))))
+    );
+
+    let (mut memory, _) = roles();
+    let room = memory.add_channel(0, "大厅");
+    let actor = common::connect_with_caps(&mut memory, "alice", "alice-pw", 1, caps);
+    let Kind::UpdateChannel(mut update) = no_op else {
+        unreachable!()
+    };
+    update.channel_id = room;
+    let reply = send_control(&mut memory, actor.id, Kind::UpdateChannel(update), 10);
+    assert!(common::sent_messages(&reply).iter().any(
+        |(_, msg)| msg.request_id == 10 && matches!(msg.kind, Some(Kind::ChannelEditResult(_)))
+    ));
 }

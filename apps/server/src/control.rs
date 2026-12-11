@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use protocol::control::proto::{ControlMessage, control_message::Kind};
 use protocol::{Framer, encode_frame};
-use server_core::{Action, Server, SessionId};
+use server_core::{Action, Server, SessionId, SessionState};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
@@ -24,6 +24,29 @@ use crate::{Shared, now_ms};
 const OUTBOX_CAPACITY: usize = 64;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const TLS_TIMEOUT_ERROR: &str = "TLS 握手超时";
+pub(crate) const AUTH_TIMEOUT_ERROR: &str = "应用认证超时";
+
+/// 单个监听器的连接建立限额。
+#[derive(Debug, Clone, Copy)]
+pub struct HandshakeLimits {
+    /// 从接收 TCP 连接到完成应用认证的最大连接数。
+    pub max_pending: usize,
+    /// 从接收 TCP 连接开始的 TLS 握手期限。
+    pub tls_timeout: Duration,
+    /// TLS 完成后，收到并处理 ClientHello 和 Auth 的总期限。
+    pub auth_timeout: Duration,
+}
+
+impl Default for HandshakeLimits {
+    fn default() -> Self {
+        Self {
+            max_pending: 32,
+            tls_timeout: Duration::from_secs(5),
+            auth_timeout: Duration::from_secs(10),
+        }
+    }
+}
 
 /// 一条控制连接的出站队列与关闭通知。
 pub struct Outbox {
@@ -132,17 +155,43 @@ pub fn serve(
     shared: Arc<Shared>,
     acceptor: TlsAcceptor,
 ) -> tokio::task::JoinHandle<()> {
+    serve_with_limits(listener, shared, acceptor, HandshakeLimits::default())
+}
+
+/// 使用指定的连接建立限额在已绑定的 listener 上跑 accept 循环。
+pub fn serve_with_limits(
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    acceptor: TlsAcceptor,
+    limits: HandshakeLimits,
+) -> tokio::task::JoinHandle<()> {
     let dispatcher = Arc::new(ControlDispatcher::default());
+    let pending = Arc::new(Semaphore::new(limits.max_pending));
     tokio::spawn(async move {
         loop {
             let Ok((stream, peer)) = listener.accept().await else {
                 continue;
             };
+            // 满额时关闭新连接，既不排队也不创建额外任务。
+            let Ok(permit) = Arc::clone(&pending).try_acquire_owned() else {
+                continue;
+            };
+            let tls_deadline = Instant::now() + limits.tls_timeout;
             let shared = Arc::clone(&shared);
             let acceptor = acceptor.clone();
             let dispatcher = Arc::clone(&dispatcher);
             tokio::spawn(async move {
-                if let Err(message) = handle(shared, acceptor, stream, dispatcher).await {
+                if let Err(message) = handle(
+                    shared,
+                    acceptor,
+                    stream,
+                    dispatcher,
+                    permit,
+                    tls_deadline,
+                    limits.auth_timeout,
+                )
+                .await
+                {
                     eprintln!("控制面连接 {peer} 结束：{message}");
                 }
             });
@@ -155,12 +204,20 @@ async fn handle(
     acceptor: TlsAcceptor,
     stream: TcpStream,
     dispatcher: Arc<ControlDispatcher>,
+    permit: OwnedSemaphorePermit,
+    tls_deadline: Instant,
+    auth_timeout: Duration,
 ) -> Result<(), String> {
     stream.set_nodelay(true).ok();
-    let tls = acceptor
-        .accept(stream)
+    let tls = timeout_at(tls_deadline, acceptor.accept(stream))
         .await
+        .map_err(|_| TLS_TIMEOUT_ERROR.to_owned())?
         .map_err(|e| format!("TLS 握手失败：{e}"))?;
+    let tls_finished = Instant::now();
+    if tls_finished >= tls_deadline {
+        return Err(TLS_TIMEOUT_ERROR.to_owned());
+    }
+    let auth_deadline = tls_finished + auth_timeout;
 
     // ---- 分配身份：voice_token 必须是 16 字节随机量（它是未认证源地址唯一的凭证）----
     let mut voice_token = [0u8; protocol::VOICE_TOKEN_LEN];
@@ -204,8 +261,9 @@ async fn handle(
     let result = tokio::select! {
         biased;
         result = &mut writes => result,
+        result = wait_for_auth_deadline(&shared, session_id, auth_deadline) => result,
         result = read_control(reader, incoming) => result,
-        result = dispatch_frames(frames, &shared, session_id, &dispatcher) => match result {
+        result = dispatch_frames(frames, &shared, session_id, &dispatcher, permit, auth_deadline) => match result {
             Ok(()) => writes.await,
             Err(error) => Err(error),
         },
@@ -231,11 +289,9 @@ async fn read_control(
         if n == 0 {
             return Ok(());
         }
-        framer
-            .push(&buf[..n])
-            .map_err(|error| format!("分帧失败：{error}"))?;
+        let mut chunk = &buf[..n];
         while let Some(frame) = framer
-            .poll_frame()
+            .consume(&mut chunk)
             .map_err(|error| format!("分帧失败：{error}"))?
         {
             incoming
@@ -245,14 +301,46 @@ async fn read_control(
     }
 }
 
+fn session_ready(shared: &Shared, session_id: SessionId) -> bool {
+    shared
+        .server
+        .lock()
+        .expect("锁没中毒")
+        .session(session_id)
+        .is_some_and(|session| session.state == SessionState::Ready)
+}
+
+async fn wait_for_auth_deadline(
+    shared: &Shared,
+    session_id: SessionId,
+    deadline: Instant,
+) -> Result<(), String> {
+    sleep_until(deadline).await;
+    // 工作线程在相同状态锁下检查期限并提交；已就绪的连接不再受握手期限限制。
+    if session_ready(shared, session_id) {
+        std::future::pending().await
+    } else {
+        Err(AUTH_TIMEOUT_ERROR.to_owned())
+    }
+}
+
 async fn dispatch_frames(
     mut incoming: mpsc::Receiver<ControlMessage>,
     shared: &Arc<Shared>,
     session_id: SessionId,
     dispatcher: &ControlDispatcher,
+    permit: OwnedSemaphorePermit,
+    auth_deadline: Instant,
 ) -> Result<(), String> {
+    let mut pending = Some(permit);
     while let Some(frame) = incoming.recv().await {
-        dispatcher.dispatch(shared, session_id, frame).await?;
+        let deadline = pending.as_ref().map(|_| auth_deadline);
+        dispatcher
+            .dispatch(shared, session_id, frame, deadline)
+            .await?;
+        if pending.is_some() && session_ready(shared, session_id) {
+            pending = None;
+        }
         if !shared
             .outbox
             .lock()
@@ -411,9 +499,9 @@ mod tests {
         }
 
         let bytes = healthy_rx.frames.try_recv().unwrap();
+        let mut chunk = bytes.as_slice();
         let mut framer = Framer::new();
-        framer.push(&bytes).unwrap();
-        assert_eq!(framer.poll_frame().unwrap().unwrap().request_id, 3);
+        assert_eq!(framer.consume(&mut chunk).unwrap().unwrap().request_id, 3);
 
         let (writer, mut peer) = tokio::io::duplex(128);
         let error = write_outbox(writer, slow_rx, WRITE_TIMEOUT)
@@ -436,11 +524,11 @@ mod tests {
         write_outbox(writer, receiver, WRITE_TIMEOUT).await.unwrap();
         let mut bytes = Vec::new();
         peer.read_to_end(&mut bytes).await.unwrap();
+        let mut chunk = bytes.as_slice();
         let mut framer = Framer::new();
-        framer.push(&bytes).unwrap();
-        assert_eq!(framer.poll_frame().unwrap(), Some(pong(17)));
-        assert_eq!(framer.poll_frame().unwrap(), Some(kicked()));
-        assert!(framer.poll_frame().unwrap().is_none());
+        assert_eq!(framer.consume(&mut chunk).unwrap(), Some(pong(17)));
+        assert_eq!(framer.consume(&mut chunk).unwrap(), Some(kicked()));
+        assert!(framer.consume(&mut chunk).unwrap().is_none());
     }
 
     #[tokio::test]

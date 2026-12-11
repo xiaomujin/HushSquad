@@ -7,7 +7,7 @@
 
 use protocol::control::proto as pb;
 use protocol::control::proto::control_message::Kind;
-use protocol::{ControlMessage, PROTOCOL_VERSION, caps};
+use protocol::{ControlMessage, MAX_CHANNEL_USERS, PROTOCOL_VERSION, caps};
 
 use crate::auth::{AuthError, AuthMethod, AuthOutcome, UserEntry};
 use crate::channel::{Channel, ChannelId, FLAG_CONTAINER, UserId};
@@ -78,8 +78,6 @@ fn error_reply(request_id: u64, code: pb::ErrorCode, message: &str) -> ControlMe
 
 /// 频道名最长多少个**字符**（不是字节：中文频道名 32 个字绰绰有余）。
 const MAX_CHANNEL_NAME: usize = 32;
-/// 单频道人数上限的合法上界（0 表示用服务器默认）。
-const MAX_CHANNEL_USERS: u32 = 1024;
 /// 频道树最大深度，根级算第 1 层。与 UI 的 `buildTree(maxDepth = 3)` 对齐。
 const MAX_CHANNEL_DEPTH: u32 = 3;
 /// 认得的 `flags` 位：1=临时 2=需要密码 4=只允许监听 8=分组。
@@ -139,9 +137,22 @@ impl ControlJob {
 /// 阻塞工作返回的数据，由 `Server::finish_control` 消费。
 pub struct ControlCompletion(CompletedWork);
 
+enum UserQuery {
+    LegacyList,
+    Page(UserId),
+    Permissions(pb::SetUserPerms),
+}
+
+const ACCOUNT_PAGE_ROWS: usize = 64;
+
 enum CompletedWork {
     Auth(SessionId, u64, Result<AuthOutcome, AuthError>),
-    ListUsers(SessionId, u64, Result<Vec<UserEntry>, AuthError>),
+    ListUsers(
+        SessionId,
+        u64,
+        Option<UserId>,
+        Result<Vec<UserEntry>, AuthError>,
+    ),
     CheckPerms(
         SessionId,
         u64,
@@ -204,7 +215,16 @@ impl Server {
 
         let request_id = msg.request_id;
         let mut job = None;
-        let actions = match msg.kind {
+        let edits_channel = matches!(
+            msg.kind,
+            Some(
+                Kind::CreateChannel(_)
+                    | Kind::UpdateChannel(_)
+                    | Kind::MoveChannel(_)
+                    | Kind::DeleteChannel(_)
+            )
+        );
+        let mut actions = match msg.kind {
             Some(Kind::ClientHello(hello)) => {
                 self.on_client_hello(session_id, request_id, hello, now_ms)
             }
@@ -215,9 +235,18 @@ impl Server {
             Some(Kind::MoveUser(req)) => self.on_move_user(session_id, request_id, req),
             Some(Kind::SetUserState(req)) => self.on_set_user_state(session_id, request_id, req),
             Some(Kind::KickUser(req)) => self.on_kick_user(session_id, request_id, req),
-            Some(Kind::ListUsers(_)) => return self.prepare_users(session_id, request_id, None),
+            Some(Kind::ListUsers(_)) => {
+                return self.prepare_users(session_id, request_id, UserQuery::LegacyList);
+            }
+            Some(Kind::ListUsersPage(page)) => {
+                return self.prepare_users(
+                    session_id,
+                    request_id,
+                    UserQuery::Page(page.after_user_id),
+                );
+            }
             Some(Kind::SetUserPerms(req)) => {
-                return self.prepare_users(session_id, request_id, Some(req));
+                return self.prepare_users(session_id, request_id, UserQuery::Permissions(req));
             }
             Some(Kind::CreateChannel(req)) => {
                 self.on_create_channel(session_id, request_id, req, &mut job)
@@ -253,6 +282,11 @@ impl Server {
                 Vec::new()
             }
         };
+        if edits_channel && job.is_none() && !actions.iter().any(|action| {
+            matches!(action, Action::Send { msg, .. } if matches!(msg.kind, Some(Kind::Error(_))))
+        }) {
+            actions.extend(self.channel_edit_success(session_id, request_id));
+        }
         ControlStep { actions, job }
     }
 
@@ -262,8 +296,8 @@ impl Server {
             CompletedWork::Auth(id, request, result) => {
                 self.finish_auth(id, request, result).into()
             }
-            CompletedWork::ListUsers(id, request, result) => {
-                self.finish_list_users(id, request, result).into()
+            CompletedWork::ListUsers(id, request, after, result) => {
+                self.finish_list_users(id, request, after, result).into()
             }
             CompletedWork::CheckPerms(id, request, change, result) => {
                 self.prepare_perms_commit(id, request, change, result)
@@ -272,10 +306,16 @@ impl Server {
                 .finish_perms_commit(id, request, changes, result)
                 .into(),
             CompletedWork::SaveChannels(id, request, result) => {
-                if self.session(id).is_some()
-                    && let Err(error) = result
-                {
-                    return vec![Action::send(
+                if !self.session(id).is_some_and(Session::is_ready) {
+                    return ControlStep::default();
+                }
+                match result {
+                    Ok(()) => self
+                        .channel_edit_success(id, request)
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .into(),
+                    Err(error) => vec![Action::send(
                         id,
                         error_reply(
                             request,
@@ -283,9 +323,8 @@ impl Server {
                             &format!("频道改动已生效，但没能写进磁盘（重启会丢）：{error}"),
                         ),
                     )]
-                    .into();
+                    .into(),
                 }
-                ControlStep::default()
             }
         }
     }
@@ -329,7 +368,8 @@ impl Server {
         }
 
         // 能力位取交集：双方都置位才启用。
-        let server_caps = caps::RED | caps::DTX | caps::STATS;
+        let server_caps =
+            caps::RED | caps::DTX | caps::STATS | caps::CONTROL_PAGING | caps::CHANNEL_EDIT_RESULTS;
         let agreed = hello.caps & server_caps;
 
         let (session_id_u64, sender_id, voice_token, key_epoch, channel_epoch) = {
@@ -346,6 +386,7 @@ impl Server {
         };
         if let Some(s) = self.session_mut(session_id) {
             s.state = SessionState::AwaitAuth;
+            s.caps = agreed;
         }
         let limits = self.config().limits;
         let hello_out = pb::ServerHello {
@@ -443,6 +484,28 @@ impl Server {
         }
         match result {
             Ok(outcome) => {
+                let Some(snapshot) = self.prepare_channel_sync(session_id, &outcome) else {
+                    let message = "频道快照超过连接支持的大小，请升级客户端或联系管理员";
+                    return vec![
+                        Action::send(
+                            session_id,
+                            envelope(
+                                request_id,
+                                Kind::AuthResult(pb::AuthResult {
+                                    ok: false,
+                                    error_code: pb::ErrorCode::Internal as u32,
+                                    message: message.to_owned(),
+                                    ..Default::default()
+                                }),
+                            ),
+                        ),
+                        Action::Close {
+                            session: session_id,
+                            code: pb::ErrorCode::Internal as u32,
+                            message: message.to_owned(),
+                        },
+                    ];
+                };
                 let mut actions = Vec::new();
                 // 成员表按账号索引。新会话就绪前撤销旧会话，并先通知旧频道的成员。
                 if let Some(previous) = self.session_of_user(outcome.user_id) {
@@ -481,7 +544,11 @@ impl Server {
                         }),
                     ),
                 ));
-                actions.push(Action::send(session_id, self.channel_sync_msg()));
+                actions.extend(
+                    snapshot
+                        .into_iter()
+                        .map(|msg| Action::send(session_id, msg)),
+                );
                 actions
             }
             Err(err) => {
@@ -545,30 +612,39 @@ impl Server {
                 ),
             )];
         }
+        if let Some(error) = self.channel_entry_error(channel_id, request_id) {
+            return vec![Action::send(session_id, error)];
+        }
+        self.apply_channel_move(session_id, channel_id, request_id)
+    }
+
+    fn channel_entry_error(
+        &self,
+        channel_id: ChannelId,
+        request_id: u64,
+    ) -> Option<ControlMessage> {
         let Some(channel) = self.channel(channel_id) else {
-            return vec![Action::send(
-                session_id,
-                error_reply(request_id, pb::ErrorCode::ChannelNotFound, "频道不存在"),
-            )];
+            return Some(error_reply(
+                request_id,
+                pb::ErrorCode::ChannelNotFound,
+                "频道不存在",
+            ));
         };
         if channel.is_container() {
-            return vec![Action::send(
-                session_id,
-                error_reply(
-                    request_id,
-                    pb::ErrorCode::PermissionDenied,
-                    "这是分组，不能加入",
-                ),
-            )];
+            return Some(error_reply(
+                request_id,
+                pb::ErrorCode::PermissionDenied,
+                "这是分组，不能加入",
+            ));
         }
         if !channel.has_room(self.config().max_channel_users) {
-            return vec![Action::send(
-                session_id,
-                error_reply(request_id, pb::ErrorCode::ChannelFull, "频道已满"),
-            )];
+            return Some(error_reply(
+                request_id,
+                pb::ErrorCode::ChannelFull,
+                "频道已满",
+            ));
         }
-
-        self.apply_channel_move(session_id, channel_id, request_id)
+        None
     }
 
     /// 自己加入和管理员移动共用同一条路径。客户端持有全服成员表，移动只改成员的频道。
@@ -628,27 +704,10 @@ impl Server {
         let Some(state) = self.channel_state(channel_id) else {
             return Vec::new();
         };
-        let mut targets: Vec<SessionId> = self
-            .channels()
-            .get(&channel_id)
-            .map(|c| {
-                c.members
-                    .iter()
-                    .filter_map(|user| {
-                        self.sessions_ready()
-                            .find(|s| s.user_id == *user)
-                            .map(|s| s.id)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        targets.sort_unstable();
-        targets.dedup();
-        targets
-            .into_iter()
-            .map(|to| {
+        self.channel_sessions(channel_id)
+            .map(|session| {
                 Action::send(
-                    to,
+                    session.id,
                     envelope(
                         0,
                         Kind::ChannelUpdated(pb::ChannelUpdated {
@@ -707,31 +766,67 @@ impl Server {
             parent_id: c.parent,
             name: c.name.clone(),
             position: c.position,
-            max_users: c.max_users,
+            max_users: c.advertised_max_users(),
             flags: c.flags,
             description: c.description.clone(),
             channel_epoch: u32::from(c.epoch),
         })
     }
 
-    /// 全量频道 + 用户快照。
-    fn channel_sync_msg(&self) -> ControlMessage {
+    /// 先生成认证成功后的快照。尺寸不合适时仍保留已有会话。
+    fn prepare_channel_sync(
+        &self,
+        session_id: SessionId,
+        outcome: &AuthOutcome,
+    ) -> Option<Vec<ControlMessage>> {
+        let previous_channel = self
+            .session_of_user(outcome.user_id)
+            .and_then(|previous| self.session(previous))
+            .and_then(|previous| previous.channel);
         let channels = self
             .channels()
-            .values()
-            .filter_map(|c| self.channel_state(c.id))
+            .keys()
+            .filter_map(|&id| {
+                let mut channel = self.channel_state(id)?;
+                if previous_channel == Some(id) {
+                    channel.channel_epoch = u32::from(self.next_epoch);
+                }
+                Some(channel)
+            })
             .collect();
-        let users = self
+        let mut users: Vec<_> = self
             .sessions_ready()
-            .filter_map(|s| self.user_state(s.id))
+            .filter(|session| session.user_id != outcome.user_id)
+            .filter_map(|session| self.user_state(session.id))
             .collect();
-        envelope(
+        let mut joining = self.user_state(session_id)?;
+        joining.user_id = outcome.user_id;
+        joining.name.clone_from(&outcome.name);
+        let self_channel_id = joining.channel_id;
+        users.push(joining);
+        let full = envelope(
             0,
             Kind::ChannelSync(pb::ChannelSync {
                 channels,
                 users,
-                self_channel_id: 0,
+                self_channel_id,
             }),
+        );
+        if full.fits_frame() {
+            return Some(vec![full]);
+        }
+        if self.session(session_id)?.caps & caps::CONTROL_PAGING == 0 {
+            return None;
+        }
+        let Some(Kind::ChannelSync(sync)) = full.kind else {
+            return None;
+        };
+        let parts = protocol::control::split_channel_sync(sync)?;
+        Some(
+            parts
+                .into_iter()
+                .map(|part| envelope(0, Kind::ChannelSyncPart(part)))
+                .collect(),
         )
     }
 
@@ -853,31 +948,11 @@ impl Server {
                 ),
             )];
         }
-        let Some(channel) = self.channel(req.channel_id) else {
-            return vec![Action::send(
-                session_id,
-                error_reply(request_id, pb::ErrorCode::ChannelNotFound, "频道不存在"),
-            )];
-        };
-        if channel.is_container() {
-            return vec![Action::send(
-                session_id,
-                error_reply(
-                    request_id,
-                    pb::ErrorCode::PermissionDenied,
-                    "这是分组，不能加入",
-                ),
-            )];
-        }
-        if !channel.has_room(self.config().max_channel_users) {
-            return vec![Action::send(
-                session_id,
-                error_reply(request_id, pb::ErrorCode::ChannelFull, "频道已满"),
-            )];
-        }
         if self.session(target).and_then(|s| s.channel) == Some(req.channel_id) {
-            // 已经在那儿了。不报错：右键点错一次不该弹窗。
             return Vec::new();
+        }
+        if let Some(error) = self.channel_entry_error(req.channel_id, request_id) {
+            return vec![Action::send(session_id, error)];
         }
         self.apply_channel_move(target, req.channel_id, 0)
     }
@@ -1002,7 +1077,7 @@ impl Server {
         &mut self,
         session_id: SessionId,
         request_id: u64,
-        change: Option<pb::SetUserPerms>,
+        query: UserQuery,
     ) -> ControlStep {
         if let Some(actions) = self.require(session_id, request_id, perms::ADMIN) {
             return actions.into();
@@ -1020,14 +1095,19 @@ impl Server {
         };
         ControlStep {
             actions: Vec::new(),
-            job: Some(ControlJob::new(move || {
-                let result = admin.list_users();
-                match change {
-                    Some(change) => {
-                        CompletedWork::CheckPerms(session_id, request_id, change, result)
-                    }
-                    None => CompletedWork::ListUsers(session_id, request_id, result),
+            job: Some(ControlJob::new(move || match query {
+                UserQuery::Permissions(change) => {
+                    CompletedWork::CheckPerms(session_id, request_id, change, admin.list_users())
                 }
+                UserQuery::LegacyList => {
+                    CompletedWork::ListUsers(session_id, request_id, None, admin.list_users())
+                }
+                UserQuery::Page(after) => CompletedWork::ListUsers(
+                    session_id,
+                    request_id,
+                    Some(after),
+                    admin.list_users_after(after, ACCOUNT_PAGE_ROWS + 1),
+                ),
             })),
         }
     }
@@ -1036,6 +1116,7 @@ impl Server {
         &mut self,
         session_id: SessionId,
         request_id: u64,
+        after: Option<UserId>,
         result: Result<Vec<UserEntry>, AuthError>,
     ) -> Vec<Action> {
         if self.session(session_id).is_none() {
@@ -1054,7 +1135,7 @@ impl Server {
             }
         };
         let online: Vec<UserId> = self.sessions_ready().map(|s| s.user_id).collect();
-        let users = entries
+        let mut users: Vec<_> = entries
             .into_iter()
             .map(|entry| pb::UserEntry {
                 user_id: entry.user_id,
@@ -1064,10 +1145,48 @@ impl Server {
                 online: online.contains(&entry.user_id),
             })
             .collect();
-        vec![Action::send(
-            session_id,
-            envelope(request_id, Kind::UserList(pb::UserList { users })),
-        )]
+        let message = if after.is_some() {
+            let mut more = users.len() > ACCOUNT_PAGE_ROWS;
+            users.truncate(ACCOUNT_PAGE_ROWS);
+            loop {
+                let next_after_user_id = if more {
+                    users.last().map_or(0, |entry| entry.user_id)
+                } else {
+                    0
+                };
+                let message = envelope(
+                    request_id,
+                    Kind::UserListPage(pb::UserListPage {
+                        users: users.clone(),
+                        next_after_user_id,
+                    }),
+                );
+                if message.fits_frame() {
+                    break message;
+                }
+                if users.len() <= 1 {
+                    break error_reply(
+                        request_id,
+                        pb::ErrorCode::Internal,
+                        "账号记录超过控制帧限制",
+                    );
+                }
+                users.pop();
+                more = true;
+            }
+        } else {
+            let message = envelope(request_id, Kind::UserList(pb::UserList { users }));
+            if message.fits_frame() {
+                message
+            } else {
+                error_reply(
+                    request_id,
+                    pb::ErrorCode::Internal,
+                    "账号列表过大，请升级客户端以分页读取",
+                )
+            }
+        };
+        vec![Action::send(session_id, message)]
     }
 
     fn prepare_perms_commit(
@@ -1245,6 +1364,20 @@ impl Server {
 
     // ------------------------------------------------------------ 频道结构（P7-2）
 
+    fn channel_edit_success(&self, session_id: SessionId, request_id: u64) -> Option<Action> {
+        self.session(session_id)
+            .filter(|session| session.is_ready() && session.caps & caps::CHANNEL_EDIT_RESULTS != 0)
+            .map(|_| {
+                Action::send(
+                    session_id,
+                    envelope(
+                        request_id,
+                        Kind::ChannelEditResult(pb::ChannelEditResult {}),
+                    ),
+                )
+            })
+    }
+
     /// 把一条频道消息发给所有就绪会话。
     ///
     /// 频道树是**全局**的：任何结构变化都要让所有人看到，而不是只告诉「相关的人」。
@@ -1260,22 +1393,44 @@ impl Server {
         self.emit(crate::Event::ChannelChanged { channel, action });
     }
 
-    fn channel_save(&self, session_id: SessionId, request_id: u64) -> Option<ControlJob> {
+    fn commit_channel_change(
+        &mut self,
+        channel: ChannelId,
+        action: &'static str,
+        session_id: SessionId,
+        request_id: u64,
+    ) -> Option<ControlJob> {
+        self.note_channel_change(channel, action);
         let store = self.channel_store.clone()?;
-        let rows = self.channel_rows();
+        let snapshot = self.channel_snapshot();
         Some(ControlJob::new(move || {
-            CompletedWork::SaveChannels(session_id, request_id, store.save(&rows))
+            CompletedWork::SaveChannels(session_id, request_id, store.save(&snapshot))
         }))
     }
 
-    /// 同级里有没有重名（`ignore` 是自己，改名时要排掉）。
-    fn sibling_name_taken(&self, parent: ChannelId, name: &str, ignore: Option<ChannelId>) -> bool {
+    /// 创建、改名与移动共用同级重名判定。
+    fn sibling_name_conflict(
+        &self,
+        parent: ChannelId,
+        name: &str,
+        ignore: Option<ChannelId>,
+        request_id: u64,
+    ) -> Option<ControlMessage> {
         let lowered = name.to_lowercase();
-        self.channels().values().any(|channel| {
-            channel.parent == parent
-                && Some(channel.id) != ignore
-                && channel.name.to_lowercase() == lowered
-        })
+        self.channels()
+            .values()
+            .any(|channel| {
+                channel.parent == parent
+                    && Some(channel.id) != ignore
+                    && channel.name.to_lowercase() == lowered
+            })
+            .then(|| {
+                error_reply(
+                    request_id,
+                    pb::ErrorCode::Conflict,
+                    &format!("同级已经有叫「{name}」的频道了"),
+                )
+            })
     }
 
     /// 按给定顺序把兄弟的 `position` 重排成 0..n-1（顺手把 `parent` 也写上）。
@@ -1326,15 +1481,8 @@ impl Server {
                 )];
             }
         }
-        if self.sibling_name_taken(req.parent_id, &name, None) {
-            return vec![Action::send(
-                session_id,
-                error_reply(
-                    request_id,
-                    pb::ErrorCode::Conflict,
-                    &format!("同级已经有叫「{name}」的频道了"),
-                ),
-            )];
+        if let Some(error) = self.sibling_name_conflict(req.parent_id, &name, None, request_id) {
+            return vec![Action::send(session_id, error)];
         }
         if req.max_users > MAX_CHANNEL_USERS {
             return vec![Action::send(
@@ -1350,10 +1498,13 @@ impl Server {
         let mut channel = Channel::new(0, req.parent_id, name);
         channel.flags = req.flags & KNOWN_CHANNEL_FLAGS;
         channel.max_users = req.max_users;
-        channel.position = self.children_of(req.parent_id).len() as u32;
-        let id = self.insert_channel(channel);
-        self.note_channel_change(id, "create");
-        *job = self.channel_save(session_id, request_id);
+        let Some(id) = self.insert_channel(channel) else {
+            return vec![Action::send(
+                session_id,
+                error_reply(request_id, pb::ErrorCode::Internal, "频道 ID 已耗尽"),
+            )];
+        };
+        *job = self.commit_channel_change(id, "create", session_id, request_id);
 
         let mut actions = Vec::new();
         if let Some(state) = self.channel_state(id) {
@@ -1398,15 +1549,10 @@ impl Server {
                     )];
                 }
             };
-            if self.sibling_name_taken(parent, &cleaned, Some(req.channel_id)) {
-                return vec![Action::send(
-                    session_id,
-                    error_reply(
-                        request_id,
-                        pb::ErrorCode::Conflict,
-                        &format!("同级已经有叫「{cleaned}」的频道了"),
-                    ),
-                )];
+            if let Some(error) =
+                self.sibling_name_conflict(parent, &cleaned, Some(req.channel_id), request_id)
+            {
+                return vec![Action::send(session_id, error)];
             }
             name = Some(cleaned);
         }
@@ -1449,8 +1595,7 @@ impl Server {
                 channel.flags = flags & KNOWN_CHANNEL_FLAGS;
             }
         }
-        self.note_channel_change(req.channel_id, "update");
-        *job = self.channel_save(session_id, request_id);
+        *job = self.commit_channel_change(req.channel_id, "update", session_id, request_id);
 
         let mut actions = Vec::new();
         if let Some(state) = self.channel_state(req.channel_id) {
@@ -1533,6 +1678,17 @@ impl Server {
             )];
         }
 
+        if old_parent != req.parent_id
+            && let Some(error) = self.sibling_name_conflict(
+                req.parent_id,
+                &existing.name,
+                Some(req.channel_id),
+                request_id,
+            )
+        {
+            return vec![Action::send(session_id, error)];
+        }
+
         // 落点：先按「不含自己」的兄弟算，越界就夹到末尾。
         let mut order: Vec<ChannelId> = self
             .children_of(req.parent_id)
@@ -1541,16 +1697,12 @@ impl Server {
             .collect();
         let position = (req.position as usize).min(order.len());
         order.insert(position, req.channel_id);
-        if let Some(channel) = self.channel_mut(req.channel_id) {
-            channel.parent = req.parent_id;
-        }
         self.renumber(req.parent_id, &order);
         if old_parent != req.parent_id {
             let old_order = self.children_of(old_parent);
             self.renumber(old_parent, &old_order);
         }
-        self.note_channel_change(req.channel_id, "move");
-        *job = self.channel_save(session_id, request_id);
+        *job = self.commit_channel_change(req.channel_id, "move", session_id, request_id);
 
         // 广播受影响的每一个频道：客户端按 id 覆盖，所以兄弟的 position 变化也要发，
         // 否则它那边的顺序会和服务器的顺序不一致。
@@ -1629,8 +1781,7 @@ impl Server {
         }
         let order = self.children_of(parent);
         self.renumber(parent, &order);
-        self.note_channel_change(req.channel_id, "delete");
-        *job = self.channel_save(session_id, request_id);
+        *job = self.commit_channel_change(req.channel_id, "delete", session_id, request_id);
 
         let mut actions = Vec::new();
         // 先发删除，再发兄弟的新位置：客户端按顺序处理，中间不会出现「顺序错了」的一瞬。

@@ -1,21 +1,26 @@
 <script lang="ts">
   import type { Channel } from '../lib/ipc';
   import { backend } from '../lib/backend';
+  import { ChannelRequest } from '../lib/channel-request';
   import { menu, type MenuItem } from '../lib/menu.svelte';
   import { app, FLAG_CONTAINER, PERM } from '../lib/state.svelte';
   import {
+    applyPending,
     buildTree,
     descendantCount,
     moveTarget,
     subtreeMembers,
     type DropTarget,
+    type PendingMove,
     type TreeRow,
   } from '../lib/tree';
   import ChannelDialog from './ChannelDialog.svelte';
 
-  // 渲染用 `treeChannels`（镜像 + 拖拽覆盖层），不用 `app.channels`：
-  // 拖完必须立刻看到新顺序，而服务器广播会晚一拍。
-  const rows = $derived(buildTree(app.treeChannels, app.collapsed));
+  const moveRequest = new ChannelRequest();
+  let pendingMove = $state<PendingMove | null>(null);
+  const treeChannels = $derived(applyPending(app.channels, pendingMove ? [pendingMove] : null));
+  const rows = $derived(buildTree(treeChannels, app.collapsed));
+  $effect(() => () => moveRequest.cancel());
 
   /** 打开着的对话框。四个动作共用一个组件，所以这里只记「哪一个 + 目标是谁」。 */
   type Dialog =
@@ -117,7 +122,7 @@
   /** 落点算成请求参数（`null` = 非法）。用 `treeChannels`：用户看到的是覆盖后的顺序。 */
   function resolve(target: DropTarget): { parent: number; position: number } | null {
     if (dragging === null) return null;
-    return moveTarget(app.treeChannels, dragging, target);
+    return moveTarget(treeChannels, dragging, target);
   }
 
   /**
@@ -147,6 +152,10 @@
   }
 
   function onDragStart(event: DragEvent, id: number): void {
+    if (pendingMove || !app.can(PERM.MANAGE_CHANNEL)) {
+      event.preventDefault();
+      return;
+    }
     dragging = id;
     drop = null;
     refuse = false;
@@ -196,14 +205,16 @@
     const id = dragging;
     const move = id === null ? null : resolve(target);
     endDrag();
-    if (id === null || !move) return;
-    // 先盖覆盖层：等服务器广播会有肉眼可见的延迟，拖完必须立刻看到新顺序。
-    app.setPendingMove({ channelId: id, parent: move.parent, position: move.position });
-    void backend.moveChannel(id, move.parent, move.position).catch((error) => {
-      // 命令本身失败（没连上、参数被拒）：丢掉覆盖层回到服务器给的样子。
-      app.dropPendingTree();
-      app.notify(String(error));
-    });
+    if (id === null || !move || pendingMove) return;
+    const { parent, position } = move;
+    pendingMove = { channelId: id, parent, position };
+    moveRequest.start(
+      () => backend.moveChannel(id, parent, position),
+      (error) => {
+        pendingMove = null;
+        if (error !== undefined) app.notify(error);
+      },
+    );
   }
 </script>
 

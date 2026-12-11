@@ -331,6 +331,92 @@ fn an_account_logs_in_and_then_remembers_the_device() {
 }
 
 #[test]
+fn a_stalled_tls_connection_can_be_cancelled_and_immediately_retried() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    let runtime = runtime();
+    let harness = Harness::start(&runtime, &[]);
+    let db = harness.dir.join("client.db");
+    runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = listener.local_addr().unwrap();
+        let mut stalled = harness.config(&[], &db);
+        stalled.server = stalled_addr.to_string();
+        let cancellation = hushsquad_client::Cancellation::default();
+        let old = hushsquad_client::run_with_cancellation(stalled, None, cancellation.clone());
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut byte = [0; 1];
+            socket.read_exact(&mut byte).await.unwrap();
+            cancellation.cancel();
+            let mut retry = harness.config(&[], &db);
+            retry.run_for = Some(Duration::from_millis(250));
+            retry.tone = Some(440.0);
+            let replacement = hushsquad_client::run(retry);
+            let closed = async {
+                loop {
+                    match socket.read(&mut byte).await {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+                        Err(error) => panic!("读取已关闭的连接失败：{error}"),
+                    }
+                }
+            };
+            let (summary, ()) = tokio::join!(replacement, closed);
+            assert!(summary.unwrap().frames_out > 0);
+        };
+        let (old, ()) = timeout(Duration::from_secs(3), async { tokio::join!(old, server) })
+            .await
+            .expect("取消和新会话均应在 TLS 期限之前完成");
+        assert_eq!(old.unwrap().frames_out, 0);
+        assert!(
+            store::client::ClientStore::open(&db)
+                .unwrap()
+                .fingerprint(&stalled_addr.to_string())
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn passwordless_login_is_scoped_to_the_selected_account_and_address() {
+    let runtime = runtime();
+    let harness = Harness::start(&runtime, &[("alice", "alice-pw"), ("bob", "bob-pw")]);
+    let db = harness.dir.join("client.db");
+    let port = harness.control_addr.port();
+    let run_account = |user: &str, password: &str, address: String| {
+        let mut cfg = harness.config(&["--user", user, "--password", password], &db);
+        cfg.server = address;
+        cfg.prompt_password = false;
+        cfg.run_for = Some(Duration::from_millis(250));
+        cfg.tone = Some(440.0);
+        runtime.block_on(hushsquad_client::run(cfg))
+    };
+    let address = format!("localhost:{port}");
+    let variant = format!(" LOCALHOST:0{port} ");
+    assert!(
+        run_account("alice", "alice-pw", address.clone())
+            .unwrap()
+            .frames_out
+            > 0
+    );
+    let error = run_account("bob", "", variant.clone()).unwrap_err();
+    assert!(error.contains("没有这个账号的免密凭据"), "{error}");
+    assert!(
+        run_account("bob", "bob-pw", variant.clone())
+            .unwrap()
+            .frames_out
+            > 0
+    );
+    assert!(run_account("alice", "", variant).unwrap().frames_out > 0);
+    assert!(run_account("bob", "", address).unwrap().frames_out > 0);
+}
+
+#[test]
 fn a_wrong_password_is_rejected_before_the_voice_path() {
     let runtime = runtime();
     let harness = Harness::start(&runtime, &[("alice", "alice-pw")]);
@@ -409,7 +495,7 @@ struct AudioHost {
 
 impl Host for AudioHost {
     fn state(&self, state: &StateView) {
-        if state.phase == Phase::InChannel {
+        if matches!(state.phase, Phase::Connected | Phase::InChannel) {
             self.states.send(state.clone()).unwrap();
         }
     }
@@ -441,6 +527,56 @@ impl Host for AudioHost {
             },
         })
     }
+}
+
+#[test]
+fn startup_keeps_a_usable_lobby_and_falls_back_from_a_deleted_room() {
+    let runtime = runtime();
+    let harness = Harness::start(&runtime, &[]);
+    let db = harness.dir.join("startup-client.db");
+    {
+        let mut server = harness.shared.server.lock().unwrap();
+        server.channel_mut(1).unwrap().flags = 8;
+    }
+    let mut config = harness.config(&[], &db);
+    config.channel = "99".to_owned();
+    config.run_for = Some(Duration::from_millis(100));
+    config.tone = Some(440.0);
+    let (states, snapshots) = std::sync::mpsc::channel();
+    let host = AudioHost {
+        local: Arc::new(LocalSettings::default()),
+        states,
+        ptt_tick: None,
+    };
+    let summary = runtime
+        .block_on(hushsquad_client::run_with(
+            config.clone(),
+            Some(Box::new(host)),
+        ))
+        .expect("只有分组时保留大厅连接");
+    let first = snapshots.try_recv().expect("应发布连接成功的大厅状态");
+    assert_eq!(first.phase, Phase::Connected);
+    assert_eq!(first.self_channel, 0);
+    assert_eq!(summary.frames_out, 0);
+
+    let fallback = harness
+        .shared
+        .server
+        .lock()
+        .unwrap()
+        .add_channel(0, "可用房间");
+    let (states, snapshots) = std::sync::mpsc::channel();
+    let host = AudioHost {
+        local: Arc::new(LocalSettings::default()),
+        states,
+        ptt_tick: None,
+    };
+    runtime
+        .block_on(hushsquad_client::run_with(config, Some(Box::new(host))))
+        .expect("原房不存在时自动进入可用房间");
+    let first = snapshots.try_recv().expect("应发布回退后的进房状态");
+    assert_eq!(first.phase, Phase::InChannel);
+    assert_eq!(first.self_channel, fallback);
 }
 
 #[test]

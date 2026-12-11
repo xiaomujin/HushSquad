@@ -29,6 +29,8 @@ export interface Channel {
 }
 
 export const FLAG_CONTAINER = 8;
+export const DEFAULT_CHANNEL_USERS = 32;
+export const MAX_CHANNEL_USERS = 33;
 
 export interface Member {
   user_id: number;
@@ -114,13 +116,16 @@ export interface Net {
   jitter_ms: number;
   jitter_target_ms: number;
   jitter_max_ms: number;
-  /** 序列号空洞推断出的丢包**个数**（含打点包占用的序号）。 */
+  /** 媒体序号推断出的网络丢包数。 */
   loss: number;
   rtt_p50: number;
   rtt_p95: number;
+  /** 播放欠载帧数。 */
   underruns: number;
-  /** 采集环满丢弃的样本数；后端没报就是 `undefined`。 */
+  /** 入站包环满时本地丢弃的包数。 */
   ring_drops?: number;
+  /** PCM 环满时本地丢弃的样本数。 */
+  pcm_dropped_samples?: number;
   kbps: number;
   /** 实际 tick 频率。10 ms 节奏应当接近 100；明显偏低就是定时器粒度问题。 */
   tick_hz?: number;
@@ -141,6 +146,47 @@ export interface ConnectRequest {
   trust: { kind: 'remember'; fingerprint: string } | { kind: 'reject' };
   /** 上行语音设置。跟着连接一起下去，界面一进来就是语音激活。 */
   voice: VoiceSettings;
+  audio?: AudioSettings;
+}
+
+/** 下次连接时选择的设备和处理档。空选择使用系统默认设备。 */
+export interface AudioSettings {
+  mic: string | null;
+  speaker: string | null;
+  chain: string;
+}
+
+export interface AudioStream {
+  name: string;
+  sample_rate: number;
+  channels: number;
+}
+
+export interface AudioFault {
+  kind: string;
+  message: string;
+}
+
+export interface AudioStatus {
+  input: AudioStream | null;
+  output: AudioStream | null;
+  chain: string | null;
+  input_fault: AudioFault | null;
+  output_fault: AudioFault | null;
+}
+
+export interface AudioDevice {
+  name: string;
+  selector: string | null;
+  is_default: boolean;
+  rates: string;
+  supports_48k: boolean;
+}
+
+export interface AudioDevices {
+  inputs: AudioDevice[];
+  outputs: AudioDevice[];
+  available_chains: string[];
 }
 
 /**
@@ -173,8 +219,9 @@ export interface PttSettings {
 
 export interface Handlers {
   onPhase: (phase: Phase, error?: string) => void;
-  onChannels: (channels: Channel[], selfChannel: number) => void;
+  onChannels: (channels: Channel[], selfChannel: number, defaultChannelUsers?: number) => void;
   onMembers: (members: Member[], selfUserId: number) => void;
+  onAudio: (audio: AudioStatus) => void;
   onMeters: (meters: Meters) => void;
   /** 自己的权限位变了（认证时一次，管理员改动时再来）。 */
   onPerms: (perms: number) => void;
@@ -202,7 +249,7 @@ export interface Backend {
    */
   reconnect(): Promise<void>;
   joinChannel(channelId: number): Promise<void>;
-  /** 新建频道（需要 PERM.CREATE_CHANNEL）。maxUsers = 0 表示用服务器默认。 */
+  /** 频道编辑的 Promise 在服务器操作完成后兑现，拒绝原因仅返回这次调用。 */
   createChannel(parentId: number, name: string, flags: number, maxUsers: number): Promise<void>;
   /** 改名 / 人数上限 / 标志位（需要 PERM.MANAGE_CHANNEL）。patch 里没给的项表示不改。 */
   updateChannel(channelId: number, patch: { name?: string; maxUsers?: number; flags?: number }): Promise<void>;
@@ -210,6 +257,7 @@ export interface Backend {
   moveChannel(channelId: number, parentId: number, position: number): Promise<void>;
   /** 删除频道（连同子树，需要 PERM.MANAGE_CHANNEL）。 */
   deleteChannel(channelId: number): Promise<void>;
+  listDevices(): Promise<AudioDevices>;
   setVoice(settings: VoiceSettings): Promise<void>;
   /**
    * 按住 / 松开。
@@ -303,6 +351,7 @@ export class MockBackend implements Backend {
   #levels: Record<number, number> = {};
   #meters: Meters = { talking: false, self_level: 0, tx: false, gate: false, vad: 0, frames_sent: 0, chain_ms: 10, levels: {} };
   #frames = 0;
+  #sessionGeneration = 0;
   #timers: ReturnType<typeof setInterval>[] = [];
   #voice: VoiceSettings = { mode: 'vad', threshold_db: -38, preroll_frames: 3 };
   #ptt = false;
@@ -328,9 +377,12 @@ export class MockBackend implements Backend {
   };
 
   async connect(req: ConnectRequest): Promise<void> {
+    const generation = ++this.#sessionGeneration;
+    this.#stop();
     this.#voice = req.voice;
     this.#handlers?.onPhase('authenticating');
     await sleep(280);
+    if (generation !== this.#sessionGeneration) return;
     this.#members = [
       { user_id: SELF, name: '小木', channel_id: HALL, self_mute: false, self_deaf: false, mute: false, solo: false, server_mute: false, volume: 100 },
       { user_id: 2, name: '老K', channel_id: HALL, self_mute: false, self_deaf: false, mute: false, solo: false, server_mute: false, volume: 100 },
@@ -339,6 +391,13 @@ export class MockBackend implements Backend {
     // Mock 里自己是服主：这样评审时能看见管理面板与右键菜单。
     this.#handlers?.onPerms(511);
     this.#handlers?.onPhase('connected');
+    this.#handlers?.onAudio({
+      input: { name: '演示麦克风', sample_rate: 48000, channels: 1 },
+      output: { name: '演示扬声器', sample_rate: 48000, channels: 2 },
+      chain: req.audio?.chain ?? 'highpass,rnn,agc2',
+      input_fault: null,
+      output_fault: null,
+    });
     this.#handlers?.onChannels(this.#channels, 0);
     this.#handlers?.onMembers(this.#members, SELF);
     this.#handlers?.onNet(this.#net);
@@ -347,13 +406,16 @@ export class MockBackend implements Backend {
   }
 
   async disconnect(): Promise<void> {
+    ++this.#sessionGeneration;
     this.#stop();
     this.#handlers?.onPhase('disconnected');
   }
 
   async joinChannel(channelId: number): Promise<void> {
+    const generation = this.#sessionGeneration;
     this.#handlers?.onPhase('joining');
     await sleep(120);
+    if (generation !== this.#sessionGeneration) return;
     for (const m of this.#members) if (m.user_id === SELF) m.channel_id = channelId;
     this.#selfChannel = channelId;
     this.#handlers?.onPhase('in_channel');
@@ -361,25 +423,20 @@ export class MockBackend implements Backend {
     this.#handlers?.onMembers(this.#members, SELF);
   }
 
-  // 频道管理：Mock 真的改自己那份表并发 onChannels，所以浏览器里也能拖、能改名。
-  // 校验只做「服务器一定会拒绝的那几种」，用来演示 onNotice 这条路。
+  // 频道管理和真实后端一样通过调用的 Promise 返回结果。
   async createChannel(parentId: number, name: string, flags: number, maxUsers: number): Promise<void> {
     const trimmed = name.trim();
-    if (!trimmed || trimmed.length > 32) {
-      this.#handlers?.onNotice('频道名不能为空，且不超过 32 个字');
-      return;
-    }
-    if (parentId !== 0 && !this.#channels.some((c) => c.id === parentId)) {
-      this.#handlers?.onNotice('父频道不存在');
-      return;
-    }
+    if (!trimmed || trimmed.length > 32) throw new Error('频道名不能为空，且不超过 32 个字');
+    if (parentId !== 0 && !this.#channels.some((c) => c.id === parentId)) throw new Error('父频道不存在');
+    this.#validateChannelLimit(maxUsers);
+    this.#checkSiblingName(parentId, trimmed);
     const channel: Channel = {
       id: this.#nextId++,
       parent: parentId,
       name: trimmed,
       // 追加到末尾：新频道出现在最后一行的位置，用户不用去找。
       position: this.#channels.filter((c) => c.parent === parentId).length,
-      max_users: Math.max(0, Math.round(maxUsers)),
+      max_users: maxUsers,
       flags,
       members: 0,
     };
@@ -391,14 +448,16 @@ export class MockBackend implements Backend {
     channelId: number,
     patch: { name?: string; maxUsers?: number; flags?: number },
   ): Promise<void> {
-    if (!this.#channels.some((c) => c.id === channelId)) {
-      this.#handlers?.onNotice('频道不存在');
-      return;
-    }
+    const channel = this.#channels.find((c) => c.id === channelId);
+    if (!channel) throw new Error('频道不存在');
     const trimmed = patch.name?.trim();
-    if (patch.name !== undefined && (!trimmed || trimmed.length > 32)) {
-      this.#handlers?.onNotice('频道名不能为空，且不超过 32 个字');
-      return;
+    if (trimmed !== undefined) {
+      if (!trimmed || trimmed.length > 32) throw new Error('频道名不能为空，且不超过 32 个字');
+      this.#checkSiblingName(channel.parent, trimmed, channelId);
+    }
+    if (patch.maxUsers !== undefined) this.#validateChannelLimit(patch.maxUsers);
+    if (patch.flags !== undefined && (patch.flags & FLAG_CONTAINER) && !(channel.flags & FLAG_CONTAINER) && channel.members > 0) {
+      throw new Error('先把人移到别的频道再设成分组');
     }
     // 每次都给新对象：镜像靠「引用变了」才会重渲染，原地改字段是看不见的。
     this.#channels = this.#channels.map((c) => {
@@ -406,7 +465,7 @@ export class MockBackend implements Backend {
       return {
         ...c,
         name: trimmed ?? c.name,
-        max_users: patch.maxUsers === undefined ? c.max_users : Math.max(0, Math.round(patch.maxUsers)),
+        max_users: patch.maxUsers ?? c.max_users,
         flags: patch.flags ?? c.flags,
       };
     });
@@ -415,14 +474,12 @@ export class MockBackend implements Backend {
 
   async moveChannel(channelId: number, parentId: number, position: number): Promise<void> {
     const moved = this.#channels.find((c) => c.id === channelId);
-    if (!moved) {
-      this.#handlers?.onNotice('频道不存在');
-      return;
-    }
+    if (!moved) throw new Error('频道不存在');
+    if (parentId !== 0 && !this.#channels.some((c) => c.id === parentId)) throw new Error('目标父频道不存在');
     if (parentId === channelId || this.#isDescendant(parentId, channelId)) {
-      this.#handlers?.onNotice('不能把频道挪进它自己的子树');
-      return;
+      throw new Error('不能把频道挪进它自己的子树');
     }
+    if (parentId !== moved.parent) this.#checkSiblingName(parentId, moved.name, channelId);
     // 先按服务器会看到的样子算出新顺序（去掉被拖者，再插到 position），
     // 然后整段重排 position——不然会和兄弟撞号，界面顺序取决于名字。
     const siblings = this.#channels.filter((c) => c.parent === parentId && c.id !== channelId).sort(byPosition);
@@ -437,10 +494,7 @@ export class MockBackend implements Backend {
   }
 
   async deleteChannel(channelId: number): Promise<void> {
-    if (!this.#channels.some((c) => c.id === channelId)) {
-      this.#handlers?.onNotice('频道不存在');
-      return;
-    }
+    if (!this.#channels.some((c) => c.id === channelId)) throw new Error('频道不存在');
     // 连同子树：反复扫一遍，直到没有新的子孙被收进来（频道表很小，不值得建索引）。
     const doomed = new Set<number>([channelId]);
     for (let grew = true; grew; ) {
@@ -451,8 +505,24 @@ export class MockBackend implements Backend {
         grew = true;
       }
     }
+    if (this.#channels.some((c) => doomed.has(c.id) && c.members > 0)) {
+      throw new Error('先把频道及子频道内的人移到别的频道');
+    }
     this.#channels = this.#channels.filter((c) => !doomed.has(c.id));
     this.#pushChannels();
+  }
+
+  #validateChannelLimit(maxUsers: number): void {
+    if (!Number.isInteger(maxUsers) || maxUsers < 0 || maxUsers > MAX_CHANNEL_USERS) {
+      throw new Error(`人数上限须为 0 到 ${MAX_CHANNEL_USERS} 之间的整数`);
+    }
+  }
+
+  #checkSiblingName(parent: number, name: string, ignore?: number): void {
+    const folded = name.toLowerCase();
+    if (this.#channels.some((c) => c.parent === parent && c.id !== ignore && c.name.toLowerCase() === folded)) {
+      throw new Error(`同级已经有叫「${name}」的频道了`);
+    }
   }
 
   #pushChannels(): void {
@@ -469,6 +539,14 @@ export class MockBackend implements Backend {
       current = this.#channels.find((c) => c.id === current?.parent);
     }
     return false;
+  }
+
+  async listDevices(): Promise<AudioDevices> {
+    return {
+      inputs: [{ name: '演示麦克风', selector: 'mock:mic', is_default: true, rates: '48 kHz', supports_48k: true }],
+      outputs: [{ name: '演示扬声器', selector: 'mock:speaker', is_default: true, rates: '48 kHz', supports_48k: true }],
+      available_chains: ['none', 'highpass,agc2', 'highpass,rnn,agc2'],
+    };
   }
 
   async setVoice(settings: VoiceSettings): Promise<void> {

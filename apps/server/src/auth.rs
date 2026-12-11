@@ -20,13 +20,13 @@
 //!
 //! 匿名账号能说话、能听，但没有密码（`password_hash` 为空），所以**不能**用密码登录；
 //! 它只认那一个设备号。上限由 `--max-anonymous` 控制，默认 200。
-//! 关掉匿名登录（`--no-anonymous`）后，未登记的设备会收到明确的 `anonymous_disabled`。
+//! 关掉匿名登录（`--no-anonymous`）后，已登记和未登记的匿名设备都会收到 `anonymous_disabled`。
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use server_core::auth::{AuthError, AuthMethod, AuthOutcome, Authenticator, UserAdmin, UserEntry};
-use server_core::channel_store::{ChannelRow, ChannelStore};
+use server_core::channel_store::{ChannelRow, ChannelSnapshot, ChannelStore};
 
 use server_core::UserDb;
 use store::server::{ServerStore, UserRow};
@@ -145,6 +145,9 @@ impl Authenticator for SqliteAuth {
                 let Some(record) = store.find(username).map_err(|_| AuthError::Internal)? else {
                     return Err(AuthError::UnknownUser);
                 };
+                if record.anonymous && !self.allow_anonymous {
+                    return Err(AuthError::AnonymousDisabled);
+                }
                 match store.by_device(&digest).map_err(|_| AuthError::Internal)? {
                     Some(bound) if bound.user_id == record.user_id => {
                         outcome_of(&record, Vec::new())
@@ -153,14 +156,14 @@ impl Authenticator for SqliteAuth {
                 }
             }
             AuthMethod::Anonymous { token } => {
+                if !self.allow_anonymous {
+                    return Err(AuthError::AnonymousDisabled);
+                }
                 let digest = device_digest(token);
                 let mut store = self.store.lock().expect("锁没中毒");
                 // 见过的设备：直接放行（这就是「免登录再用一次」）。
                 if let Some(row) = store.by_device(&digest).map_err(|_| AuthError::Internal)? {
                     return outcome_of(&row, Vec::new());
-                }
-                if !self.allow_anonymous {
-                    return Err(AuthError::AnonymousDisabled);
                 }
                 let count = store.anonymous_count().map_err(|_| AuthError::Internal)?;
                 if count >= self.max_anonymous {
@@ -180,6 +183,16 @@ impl Authenticator for SqliteAuth {
     }
 }
 
+fn user_entry(row: UserRow) -> Option<UserEntry> {
+    Some(UserEntry {
+        // 存储层是 i64，协议是 u32。超出范围的行直接跳过。
+        user_id: u32::try_from(row.user_id).ok()?,
+        username: row.username,
+        perms: row.perms,
+        anonymous: row.anonymous,
+    })
+}
+
 /// 账号管理：管理面板要的两件事。
 ///
 /// 与 `Authenticator` 分开实现（理由见 `server-core::auth::UserAdmin`）：登录在握手路径上
@@ -189,18 +202,18 @@ impl UserAdmin for SqliteAuth {
         let rows = self
             .with_store(|store| store.list())
             .map_err(|_| AuthError::Internal)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|row| {
-                Some(UserEntry {
-                    // 存储层是 i64，协议是 u32。超出范围的行直接跳过，不 panic。
-                    user_id: u32::try_from(row.user_id).ok()?,
-                    username: row.username,
-                    perms: row.perms,
-                    anonymous: row.anonymous,
-                })
-            })
-            .collect())
+        Ok(rows.into_iter().filter_map(user_entry).collect())
+    }
+
+    fn list_users_after(
+        &self,
+        after: server_core::UserId,
+        limit: usize,
+    ) -> Result<Vec<UserEntry>, AuthError> {
+        let rows = self
+            .with_store(|store| store.list_after(i64::from(after), limit))
+            .map_err(|_| AuthError::Internal)?;
+        Ok(rows.into_iter().filter_map(user_entry).collect())
     }
 
     fn set_perms_batch(
@@ -229,26 +242,31 @@ impl UserAdmin for SqliteAuth {
 /// 两个 `ChannelRow` 长得一样，但属于不同的层（`server-core` 不认识 SQLite，
 /// `store` 不认识服务器逻辑）。这里做一次翻译，比让其中一边依赖另一边便宜。
 impl ChannelStore for SqliteAuth {
-    fn load(&self) -> Result<Vec<ChannelRow>, String> {
+    fn load(&self) -> Result<ChannelSnapshot, String> {
         self.with_store(|store| {
-            let rows = store.channels().load().map_err(|e| e.to_string())?;
-            Ok(rows
-                .into_iter()
-                .map(|row| ChannelRow {
-                    channel_id: row.channel_id,
-                    parent_id: row.parent_id,
-                    name: row.name,
-                    position: row.position,
-                    max_users: row.max_users,
-                    flags: row.flags,
-                    description: row.description,
-                })
-                .collect())
+            let snapshot = store.channels().load().map_err(|e| e.to_string())?;
+            Ok(ChannelSnapshot {
+                id_high_water: snapshot.id_high_water,
+                rows: snapshot
+                    .rows
+                    .into_iter()
+                    .map(|row| ChannelRow {
+                        channel_id: row.channel_id,
+                        parent_id: row.parent_id,
+                        name: row.name,
+                        position: row.position,
+                        max_users: row.max_users,
+                        flags: row.flags,
+                        description: row.description,
+                    })
+                    .collect(),
+            })
         })
     }
 
-    fn save(&self, rows: &[ChannelRow]) -> Result<(), String> {
-        let rows: Vec<store::channels::ChannelRow> = rows
+    fn save(&self, snapshot: &ChannelSnapshot) -> Result<(), String> {
+        let rows = snapshot
+            .rows
             .iter()
             .map(|row| store::channels::ChannelRow {
                 channel_id: row.channel_id,
@@ -263,7 +281,10 @@ impl ChannelStore for SqliteAuth {
         self.with_store(|store| {
             store
                 .channels()
-                .replace_all(&rows)
+                .replace_all(&store::channels::ChannelSnapshot {
+                    rows,
+                    id_high_water: snapshot.id_high_water,
+                })
                 .map_err(|e| e.to_string())
         })
     }
@@ -300,6 +321,14 @@ impl UserAdmin for SharedAuth {
         self.0.list_users()
     }
 
+    fn list_users_after(
+        &self,
+        after: server_core::UserId,
+        limit: usize,
+    ) -> Result<Vec<UserEntry>, AuthError> {
+        self.0.list_users_after(after, limit)
+    }
+
     fn set_perms_batch(
         &self,
         expected: &[(u32, u64)],
@@ -310,12 +339,12 @@ impl UserAdmin for SharedAuth {
 }
 
 impl ChannelStore for SharedAuth {
-    fn load(&self) -> Result<Vec<ChannelRow>, String> {
+    fn load(&self) -> Result<ChannelSnapshot, String> {
         self.0.load()
     }
 
-    fn save(&self, rows: &[ChannelRow]) -> Result<(), String> {
-        self.0.save(rows)
+    fn save(&self, snapshot: &ChannelSnapshot) -> Result<(), String> {
+        self.0.save(snapshot)
     }
 }
 
@@ -461,10 +490,40 @@ mod tests {
 
     #[test]
     fn anonymous_can_be_turned_off() {
-        let auth = SqliteAuth::in_memory(false).expect("内存库");
+        let mut auth = auth();
+        let device = [7; DEVICE_TOKEN_LEN];
+        let known_guest = auth
+            .authenticate(AuthMethod::Anonymous { token: &device })
+            .unwrap();
+        let alice = auth
+            .authenticate(AuthMethod::Password {
+                username: "alice",
+                password: "correct horse",
+            })
+            .unwrap();
+
+        auth.allow_anonymous = false;
+        for token in [device, [8; DEVICE_TOKEN_LEN]] {
+            assert_eq!(
+                auth.authenticate(AuthMethod::Anonymous { token: &token }),
+                Err(AuthError::AnonymousDisabled)
+            );
+        }
         assert_eq!(
-            auth.authenticate(AuthMethod::Anonymous { token: &[7u8; 16] }),
+            auth.authenticate(AuthMethod::DeviceToken {
+                username: &known_guest.name,
+                token: &device,
+            }),
             Err(AuthError::AnonymousDisabled)
+        );
+        assert_eq!(
+            auth.authenticate(AuthMethod::DeviceToken {
+                username: "alice",
+                token: &alice.device_token,
+            })
+            .unwrap()
+            .user_id,
+            alice.user_id
         );
     }
 

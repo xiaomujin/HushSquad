@@ -605,19 +605,19 @@ pub fn main(args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// 3 秒素材，够出结论又短到能在 debug 构建里跑。
-    fn material() -> Vec<f32> {
-        let path = baseline::default_root().join("clean_48k_mono.wav");
-        let samples = wav::read_mono_f32(&path).expect("读素材失败");
-        let take = (100 * FRAME_SAMPLES).min(samples.len());
-        samples[..take].to_vec()
+    /// 一秒素材沿用默认的 20 秒生成和归一化，再裁取测试片段。
+    fn material() -> &'static [f32] {
+        static CLEAN: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+        let samples =
+            CLEAN.get_or_init(|| crate::synth::fixture("clean").expect("缺少 clean 素材"));
+        &samples[..100 * FRAME_SAMPLES]
     }
 
     #[test]
     fn no_loss_is_nearly_transparent() {
         // 自检：链路上没有任何损伤时，输出必须和参考几乎一样。
         // 如果这条红了，问题在测量管线（对齐、抖动缓冲配置、样本流），不在丢包。
-        let case = run_case(&material(), "clean", 0.0, false, DEFAULT_SEED).expect("跑用例失败");
+        let case = run_case(material(), "clean", 0.0, false, DEFAULT_SEED).expect("跑用例失败");
         assert_eq!(case.packets_lost, 0, "0 % 丢包却数出丢包");
         assert!(
             case.snrseg_db > 20.0,
@@ -631,8 +631,8 @@ mod tests {
     fn loss_monotonically_degrades_quality() {
         // 丢得越多越差。不要求严格单调（随机丢包有涨落），但 10 % 必须明显差于 0 %。
         let samples = material();
-        let clean = run_case(&samples, "clean", 0.0, false, DEFAULT_SEED).expect("0 %");
-        let bad = run_case(&samples, "clean", 0.10, false, DEFAULT_SEED).expect("10 %");
+        let clean = run_case(samples, "clean", 0.0, false, DEFAULT_SEED).expect("0 %");
+        let bad = run_case(samples, "clean", 0.10, false, DEFAULT_SEED).expect("10 %");
         assert!(
             bad.snrseg_db < clean.snrseg_db - 1.0,
             "10 % 丢包 SNRseg = {:.2} dB，只比 0 % 的 {:.2} dB 低一点点",
@@ -645,8 +645,8 @@ mod tests {
     #[test]
     fn same_seed_is_bit_identical() {
         let samples = material();
-        let a = run_case(&samples, "clean", 0.05, false, 7).expect("第一次");
-        let b = run_case(&samples, "clean", 0.05, false, 7).expect("第二次");
+        let a = run_case(samples, "clean", 0.05, false, 7).expect("第一次");
+        let b = run_case(samples, "clean", 0.05, false, 7).expect("第二次");
         assert_eq!(a, b, "同种子必须逐位复现，否则弱网结论不可信");
     }
 
@@ -654,8 +654,8 @@ mod tests {
     fn redundancy_recovers_single_losses() {
         // 每包发两遍：单个丢包会被另一份补上，所以丢包数不变但 SNRseg 应当更高。
         let samples = material();
-        let plain = run_case(&samples, "clean", 0.10, false, DEFAULT_SEED).expect("无冗余");
-        let dup = run_case(&samples, "clean", 0.10, true, DEFAULT_SEED).expect("有冗余");
+        let plain = run_case(samples, "clean", 0.10, false, DEFAULT_SEED).expect("无冗余");
+        let dup = run_case(samples, "clean", 0.10, true, DEFAULT_SEED).expect("有冗余");
         assert!(
             dup.snrseg_db > plain.snrseg_db,
             "冗余没换来质量：有冗余 {:.2} dB ≤ 无冗余 {:.2} dB",

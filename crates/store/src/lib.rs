@@ -106,8 +106,9 @@ pub(crate) fn migrate(
     if current == version {
         return Ok(());
     }
-    conn.execute_batch(schema)?;
-    // PRAGMA 不支持参数绑定，这里只拼一个程序内部的常量。
-    conn.execute_batch(&format!("PRAGMA user_version = {version}"))?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(schema)?;
+    tx.pragma_update(None, "user_version", version)?;
+    tx.commit()?;
     Ok(())
 }

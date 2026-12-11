@@ -60,7 +60,7 @@ pub const USAGE: &str = r"HushSquad 服务器
   --voice-host <主机>    对外宣告的语音地址。默认**不宣告**（空 = 客户端沿用自己连
                          控制面用的地址），云主机/局域网都不用给；只有语音面在另一台
                          机器或另一个对外 IP 时才需要指定。
-  --voice-port <端口>    对外宣告的语音端口（默认同 --voice-bind）
+  --voice-port <端口>    对外宣告的语音端口（默认或填 0 时，使用语音面实际绑定的端口）
   --channel <名字>       **首次建库时**的初始频道（可重复；默认一个「大厅」）。
                          库里有频道之后这个参数被忽略 —— 之后改结构请在客户端里右键
   --no-anonymous         不允许「只用设备号」的匿名登录
@@ -91,9 +91,9 @@ pub struct Config {
     pub control_bind: String,
     /// 语音面监听地址。
     pub voice_bind: String,
-    /// 对外宣告的语音主机；`None` = 自动探测本机局域网地址。
+    /// 对外宣告的语音主机；`None` = 客户端沿用控制面主机。
     pub voice_host: Option<String>,
-    /// 对外宣告的语音端口；`None` = 取 `voice_bind` 的端口。
+    /// 对外宣告的语音端口；`None` 或 `Some(0)` = 语音面实际端口。
     pub voice_port: Option<u16>,
     /// 预建频道。
     pub channels: Vec<String>,
@@ -183,16 +183,12 @@ impl Config {
         Ok(config)
     }
 
-    /// 对外宣告的语音端口。
+    /// 对外宣告的语音端口，默认取已绑定 socket 的端口。
     #[must_use]
-    pub fn voice_port(&self) -> u16 {
-        self.voice_port.unwrap_or_else(|| {
-            self.voice_bind
-                .rsplit(':')
-                .next()
-                .and_then(|port| port.parse().ok())
-                .unwrap_or(64_739)
-        })
+    pub fn announced_voice_port(&self, bound_port: u16) -> u16 {
+        self.voice_port
+            .filter(|port| *port != 0)
+            .unwrap_or(bound_port)
     }
 }
 
@@ -211,7 +207,8 @@ mod tests {
         assert_eq!(config.command, Command::Serve);
         assert_eq!(config.db, PathBuf::from("hushsquad.db"));
         assert_eq!(config.control_bind, "0.0.0.0:64738");
-        assert_eq!(config.voice_port(), 64_739);
+        assert_eq!(config.voice_bind, "0.0.0.0:64739");
+        assert!(config.voice_port.is_none());
         assert!(config.allow_anonymous);
         assert_eq!(config.channels, vec!["大厅".to_owned()]);
     }
@@ -244,11 +241,13 @@ mod tests {
     }
 
     #[test]
-    fn voice_port_falls_back_to_the_bind_port() {
-        let config = parse(&["--voice-bind", "0.0.0.0:50000"]).unwrap();
-        assert_eq!(config.voice_port(), 50_000);
-        let config = parse(&["--voice-bind", "0.0.0.0:50000", "--voice-port", "6000"]).unwrap();
-        assert_eq!(config.voice_port(), 6_000);
+    fn voice_port_falls_back_to_the_bound_socket_port() {
+        let config = parse(&["--voice-bind", "0.0.0.0:0"]).unwrap();
+        assert_eq!(config.announced_voice_port(50_000), 50_000);
+        let config = parse(&["--voice-bind", "0.0.0.0:0", "--voice-port", "0"]).unwrap();
+        assert_eq!(config.announced_voice_port(50_000), 50_000);
+        let config = parse(&["--voice-bind", "0.0.0.0:0", "--voice-port", "6000"]).unwrap();
+        assert_eq!(config.announced_voice_port(50_000), 6_000);
     }
 
     #[test]

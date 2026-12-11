@@ -86,6 +86,8 @@ pub struct Config {
     pub user: String,
     /// 密码（只在账号登录时用）。
     pub password: String,
+    /// 未提供密码且没有本机凭据时，允许从命令行读取密码。
+    pub prompt_password: bool,
     /// 显式要求匿名登录。
     pub anonymous: bool,
     /// 要进的频道：名字或 id。
@@ -150,6 +152,7 @@ impl Default for Config {
             server: "127.0.0.1:64738".to_owned(),
             user: String::new(),
             password: String::new(),
+            prompt_password: true,
             anonymous: false,
             channel: String::new(),
             ca: None,
@@ -195,7 +198,7 @@ impl Config {
                 args.next().ok_or_else(|| format!("{arg} 缺少取值"))
             };
             match arg.as_str() {
-                "--server" => config.server = server_with_default_port(&value()?),
+                "--server" => config.server = normalize_server_address(&value()?)?,
                 "--user" => config.user = value()?,
                 "--password" => config.password = value()?,
                 "--anonymous" => config.anonymous = true,
@@ -289,26 +292,15 @@ impl Config {
     }
 }
 
-/// `主机` 后面没写端口就补 64738，省得每次都要打。
-#[must_use]
-pub fn server_with_default_port(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return "127.0.0.1:64738".to_owned();
-    }
-    // 已经有端口（最后一个冒号后面是数字）就原样用。
-    if let Some((_, port)) = trimmed.rsplit_once(':')
-        && port.parse::<u16>().is_ok()
-    {
-        return trimmed.to_owned();
-    }
-    format!("{trimmed}:64738")
-}
+pub use store::client::normalize_server_address;
 
-/// 把 `主机:端口` 里的主机切出来。
+/// 把规范化地址里的主机切出来，去掉 IPv6 括号。
 #[must_use]
 pub fn host_of(addr: &str) -> &str {
-    addr.rsplit_once(':').map_or(addr, |(host, _)| host)
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 fn seconds(text: &str, flag: &str) -> Result<Option<Duration>, String> {
@@ -345,9 +337,12 @@ mod tests {
 
     #[test]
     fn ports_are_only_added_when_missing() {
-        assert_eq!(server_with_default_port("host"), "host:64738");
-        assert_eq!(server_with_default_port("host:1234"), "host:1234");
-        assert_eq!(server_with_default_port("127.0.0.1"), "127.0.0.1:64738");
+        assert_eq!(normalize_server_address("host").unwrap(), "host:64738");
+        assert_eq!(normalize_server_address("host:1234").unwrap(), "host:1234");
+        assert_eq!(
+            normalize_server_address("127.0.0.1").unwrap(),
+            "127.0.0.1:64738"
+        );
     }
 
     #[test]
@@ -363,6 +358,14 @@ mod tests {
         assert_eq!(config.server_name(), "voice.example");
         let config = parse(&["--server-name", "other"]).unwrap();
         assert_eq!(config.server_name(), "other");
+        let config = parse(&["--server", " ::1 "]).unwrap();
+        assert_eq!(config.server, "[::1]:64738");
+        assert_eq!(config.server_name(), "::1");
+        assert_eq!(
+            normalize_server_address("[0:0::1]:01234").unwrap(),
+            "[::1]:1234"
+        );
+        assert!(normalize_server_address("voice.example:nope").is_err());
     }
 
     #[test]

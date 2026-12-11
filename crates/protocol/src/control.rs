@@ -23,6 +23,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
 /// 长度前缀本身。
 pub const LENGTH_PREFIX_LEN: usize = 4;
+/// 每次登录的快照分块上限，为控制队列中的认证结果和增量通知保留空间。
+pub const MAX_CHANNEL_SYNC_PARTS: usize = 48;
 
 /// 能力位（`ClientHello.caps` / `ServerHello.caps`）。双方都置位才启用。
 pub mod caps {
@@ -36,6 +38,10 @@ pub mod caps {
     pub const WHISPER: u64 = 8;
     /// 服务器 1 Hz 统计。
     pub const STATS: u64 = 16;
+    /// 分块频道快照与分页账号列表。
+    pub const CONTROL_PAGING: u64 = 32;
+    /// 成功的频道编辑有单独回执。
+    pub const CHANNEL_EDIT_RESULTS: u64 = 64;
 }
 
 /// 控制面错误。
@@ -79,6 +85,12 @@ impl From<prost::EncodeError> for ControlError {
 }
 
 impl ControlMessage {
+    /// 消息是否能编码到单个控制帧中。
+    #[must_use]
+    pub fn fits_frame(&self) -> bool {
+        self.encoded_len() <= MAX_CONTROL_FRAME
+    }
+
     /// 生效的协议版本：`0`（未填）视为 1，见 `.proto` 的字段注释。
     #[must_use]
     pub const fn effective_protocol(&self) -> u32 {
@@ -102,10 +114,12 @@ impl ControlMessage {
             Some(proto::control_message::Kind::ChannelAdded(_)) => "channel_added",
             Some(proto::control_message::Kind::ChannelRemoved(_)) => "channel_removed",
             Some(proto::control_message::Kind::ChannelUpdated(_)) => "channel_updated",
+            Some(proto::control_message::Kind::ChannelSyncPart(_)) => "channel_sync_part",
             Some(proto::control_message::Kind::CreateChannel(_)) => "create_channel",
             Some(proto::control_message::Kind::UpdateChannel(_)) => "update_channel",
             Some(proto::control_message::Kind::MoveChannel(_)) => "move_channel",
             Some(proto::control_message::Kind::DeleteChannel(_)) => "delete_channel",
+            Some(proto::control_message::Kind::ChannelEditResult(_)) => "channel_edit_result",
             Some(proto::control_message::Kind::JoinChannel(_)) => "join_channel",
             Some(proto::control_message::Kind::LeaveChannel(_)) => "leave_channel",
             Some(proto::control_message::Kind::UserJoined(_)) => "user_joined",
@@ -125,10 +139,68 @@ impl ControlMessage {
             Some(proto::control_message::Kind::KickUser(_)) => "kick_user",
             Some(proto::control_message::Kind::ListUsers(_)) => "list_users",
             Some(proto::control_message::Kind::UserList(_)) => "user_list",
+            Some(proto::control_message::Kind::ListUsersPage(_)) => "list_users_page",
+            Some(proto::control_message::Kind::UserListPage(_)) => "user_list_page",
             Some(proto::control_message::Kind::SetUserPerms(_)) => "set_user_perms",
             Some(proto::control_message::Kind::PermsChanged(_)) => "perms_changed",
         }
     }
+}
+
+/// 把频道快照切成连续分块。每块为外层信封和分块字段预留空间。
+#[must_use]
+pub fn split_channel_sync(snapshot: ChannelSync) -> Option<Vec<ChannelSyncPart>> {
+    const PAYLOAD_BUDGET: usize = MAX_CONTROL_FRAME - 64;
+    let ChannelSync {
+        channels,
+        users,
+        self_channel_id,
+    } = snapshot;
+    let mut parts = Vec::new();
+    let mut current = ChannelSync {
+        self_channel_id,
+        ..ChannelSync::default()
+    };
+    let mut used = current.encoded_len();
+    let mut make_room = |entry_len, current: &mut ChannelSync| {
+        if used + entry_len > PAYLOAD_BUDGET {
+            let snapshot = std::mem::replace(
+                current,
+                ChannelSync {
+                    self_channel_id,
+                    ..ChannelSync::default()
+                },
+            );
+            parts.push(ChannelSyncPart {
+                index: parts.len() as u32,
+                last: false,
+                snapshot: Some(snapshot),
+            });
+            used = current.encoded_len();
+        }
+        used += entry_len;
+        (parts.len() < MAX_CHANNEL_SYNC_PARTS && used <= PAYLOAD_BUDGET).then_some(())
+    };
+    for channel in channels {
+        make_room(
+            prost::encoding::message::encoded_len(1, &channel),
+            &mut current,
+        )?;
+        current.channels.push(channel);
+    }
+    for user in users {
+        make_room(
+            prost::encoding::message::encoded_len(2, &user),
+            &mut current,
+        )?;
+        current.users.push(user);
+    }
+    parts.push(ChannelSyncPart {
+        index: parts.len() as u32,
+        last: true,
+        snapshot: Some(current),
+    });
+    Some(parts)
 }
 
 /// 把一条消息编码成**带长度前缀**的完整帧，追加到 `out`。
@@ -168,37 +240,36 @@ impl Framer {
         Self::default()
     }
 
-    /// 喂入刚读到的字节。
+    /// 从输入切片消费至多一帧，并把切片推进到未读部分。
     ///
-    /// 这里只做**粗粒度**上限检查（缓冲不会超过「一帧上限 + 前缀」），
-    /// 真正的长度校验在 `next` 里按长度前缀做。
-    pub fn push(&mut self, bytes: &[u8]) -> Result<(), ControlError> {
-        if self.buf.len() + bytes.len() > MAX_CONTROL_FRAME + LENGTH_PREFIX_LEN {
-            return Err(ControlError::FrameTooLarge {
-                len: self.buf.len() + bytes.len(),
-            });
-        }
-        self.buf.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    /// 取出下一帧；不够一帧时返回 `Ok(None)`。
-    ///
-    /// 不叫 `next` 是因为它和 `Iterator::next` 语义不同（会失败、且不消耗「迭代器」）。
-    pub fn poll_frame(&mut self) -> Result<Option<ControlMessage>, ControlError> {
+    /// 返回 `Ok(None)` 时输入已经读完，残留的半帧由状态机保留。得到一帧后
+    /// 可以继续用同一个切片调用，直到没有完整帧。每次验证该帧自身的长度。
+    pub fn consume(&mut self, input: &mut &[u8]) -> Result<Option<ControlMessage>, ControlError> {
         if self.buf.len() < LENGTH_PREFIX_LEN {
-            return Ok(None);
+            self.copy_prefix_of(input, LENGTH_PREFIX_LEN);
+            if self.buf.len() < LENGTH_PREFIX_LEN {
+                return Ok(None);
+            }
         }
         let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
         if len > MAX_CONTROL_FRAME {
             return Err(ControlError::FrameTooLarge { len });
         }
-        if self.buf.len() < LENGTH_PREFIX_LEN + len {
+        let frame_len = LENGTH_PREFIX_LEN + len;
+        self.copy_prefix_of(input, frame_len);
+        if self.buf.len() < frame_len {
             return Ok(None);
         }
-        let msg = ControlMessage::decode(&self.buf[LENGTH_PREFIX_LEN..LENGTH_PREFIX_LEN + len])?;
-        self.buf.drain(..LENGTH_PREFIX_LEN + len);
-        Ok(Some(msg))
+        let message = decode_body(&self.buf[LENGTH_PREFIX_LEN..]);
+        self.buf.clear();
+        message.map(Some)
+    }
+
+    fn copy_prefix_of(&mut self, input: &mut &[u8], target_len: usize) {
+        let n = (target_len - self.buf.len()).min(input.len());
+        let (copied, rest) = input.split_at(n);
+        self.buf.extend_from_slice(copied);
+        *input = rest;
     }
 
     /// 当前积压的字节数。
@@ -238,9 +309,9 @@ mod tests {
         assert_eq!(declared, framed.len() - LENGTH_PREFIX_LEN);
 
         let mut framer = Framer::new();
-        framer.push(&framed).unwrap();
-        assert_eq!(framer.poll_frame().unwrap().unwrap(), msg);
-        assert!(framer.poll_frame().unwrap().is_none());
+        let mut bytes = framed.as_slice();
+        assert_eq!(framer.consume(&mut bytes).unwrap().unwrap(), msg);
+        assert!(framer.consume(&mut bytes).unwrap().is_none());
         assert_eq!(framer.buffered(), 0);
     }
 
@@ -251,8 +322,7 @@ mod tests {
         encode_frame(&msg, &mut framed).unwrap();
         let mut framer = Framer::new();
         for (i, byte) in framed.iter().enumerate() {
-            framer.push(&[*byte]).unwrap();
-            let got = framer.poll_frame().unwrap();
+            let got = framer.consume(&mut std::slice::from_ref(byte)).unwrap();
             if i + 1 == framed.len() {
                 assert_eq!(got.unwrap(), msg);
             } else {
@@ -273,30 +343,69 @@ mod tests {
         encode_frame(&a, &mut framed).unwrap();
         encode_frame(&b, &mut framed).unwrap();
         let mut framer = Framer::new();
-        framer.push(&framed).unwrap();
-        assert_eq!(framer.poll_frame().unwrap().unwrap(), a);
-        assert_eq!(framer.poll_frame().unwrap().unwrap(), b);
-        assert!(framer.poll_frame().unwrap().is_none());
+        let mut bytes = framed.as_slice();
+        assert_eq!(framer.consume(&mut bytes).unwrap().unwrap(), a);
+        assert_eq!(framer.consume(&mut bytes).unwrap().unwrap(), b);
+        assert!(framer.consume(&mut bytes).unwrap().is_none());
     }
 
     #[test]
-    fn oversize_length_prefix_is_rejected_without_buffering_it() {
+    fn oversize_length_prefix_is_rejected_without_buffering_a_body() {
         let mut framer = Framer::new();
-        let mut hdr = ((MAX_CONTROL_FRAME as u32) + 1).to_be_bytes().to_vec();
-        hdr.extend_from_slice(&[0u8; 8]);
-        framer.push(&hdr).unwrap();
+        let len = MAX_CONTROL_FRAME + 1;
+        let prefix = (len as u32).to_be_bytes();
         assert!(matches!(
-            framer.poll_frame(),
-            Err(ControlError::FrameTooLarge { .. })
+            framer.consume(&mut prefix.as_slice()),
+            Err(ControlError::FrameTooLarge { len: rejected }) if rejected == len
         ));
+        assert_eq!(framer.buffered(), LENGTH_PREFIX_LEN);
     }
 
     #[test]
-    fn unbounded_buffer_growth_is_refused() {
-        let mut framer = Framer::new();
-        let chunk = vec![0u8; 40 * 1024];
-        framer.push(&chunk).unwrap();
-        assert!(framer.push(&chunk).is_err());
+    fn max_frame_and_following_frame_are_independent_of_tcp_boundaries() {
+        let mut large = hello();
+        let Some(Kind::ClientHello(message)) = large.kind.as_mut() else {
+            unreachable!();
+        };
+        message.device_id = "a".repeat(MAX_CONTROL_FRAME - 128);
+        let padding = MAX_CONTROL_FRAME - large.encoded_len();
+        let Some(Kind::ClientHello(message)) = large.kind.as_mut() else {
+            unreachable!();
+        };
+        message.device_id.push_str(&"a".repeat(padding));
+        assert_eq!(large.encoded_len(), MAX_CONTROL_FRAME);
+
+        let next = hello();
+        let mut bytes = Vec::new();
+        encode_frame(&large, &mut bytes).unwrap();
+        let boundary = bytes.len();
+        encode_frame(&next, &mut bytes).unwrap();
+
+        for split in [
+            0,
+            1,
+            3,
+            4,
+            boundary - 1,
+            boundary,
+            boundary + 1,
+            bytes.len(),
+        ] {
+            let mut framer = Framer::new();
+            let mut frames = Vec::new();
+            for mut chunk in [&bytes[..split], &bytes[split..]] {
+                while let Some(frame) = framer.consume(&mut chunk).unwrap() {
+                    frames.push(frame);
+                }
+                assert!(chunk.is_empty());
+            }
+            assert_eq!(
+                frames.as_slice(),
+                &[large.clone(), next.clone()],
+                "split {split}"
+            );
+            assert_eq!(framer.buffered(), 0);
+        }
     }
 
     #[test]

@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use hushsquad_client::VoiceMode;
 use hushsquad_client::config::Config;
-use hushsquad_client::host::Command;
+use hushsquad_client::host::{ChannelEdit, Command};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
@@ -38,21 +38,25 @@ use crate::supervisor;
 /// 新建一个），而这两个字段要跨会话存活。
 #[derive(Clone)]
 pub struct AppState {
-    session: Arc<Mutex<Option<Session>>>,
+    connection: Arc<Mutex<Connection>>,
     voice: Arc<Mutex<ActiveVoiceSettings>>,
     ptt: Arc<Mutex<KeyBinding>>,
     /// 串行化全局热键的注册、注销和换键，避免旧会话收尾与新会话注册互相覆盖。
     pub(crate) ptt_operation: Arc<Mutex<()>>,
     /// 键现在注册着吗。与 `ptt` 分开：键可以改，注册状态是运行时事实。
     pub(crate) ptt_registration: Arc<Mutex<Option<ptt::Registration>>>,
-    /// 重连监督线程用的共享标志（代次 / 断开 / 立即重试 / 压掉重连期间的错误）。
-    pub(crate) signals: Arc<supervisor::Signals>,
+}
+
+#[derive(Default)]
+struct Connection {
+    signals: Arc<supervisor::Signals>,
+    session: Option<Session>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
         Self {
-            session: Arc::default(),
+            connection: Arc::default(),
             voice: Arc::new(Mutex::new(ActiveVoiceSettings::from(&Config {
                 voice: VoiceMode::Vad,
                 ..Config::default()
@@ -60,7 +64,6 @@ impl Default for AppState {
             ptt: Arc::new(Mutex::new(KeyBinding::default())),
             ptt_operation: Arc::default(),
             ptt_registration: Arc::default(),
-            signals: Arc::default(),
         }
     }
 }
@@ -69,10 +72,10 @@ impl AppState {
     /// 给正在跑的会话发一条指令。
     pub(crate) fn send(&self, command: Command) -> Result<(), String> {
         let guard = self
-            .session
+            .connection
             .lock()
             .map_err(|_| "会话状态锁中毒".to_owned())?;
-        match guard.as_ref() {
+        match guard.session.as_ref() {
             Some(session) if !session.is_finished() => {
                 session.send(command);
                 Ok(())
@@ -83,11 +86,12 @@ impl AppState {
 
     /// 当前会话的 PTT 输入，只有进频道之后才能注册全局热键。
     pub(crate) fn ptt_input(&self) -> Option<Arc<PttInput>> {
-        if self.is_stopping() {
+        let connection = self.connection.lock().ok()?;
+        if connection.signals.stopping() {
             return None;
         }
-        let session = self.session.lock().ok()?;
-        session
+        connection
+            .session
             .as_ref()
             .filter(|session| session.is_in_channel())
             .map(Session::ptt_input)
@@ -105,10 +109,14 @@ impl AppState {
     fn set_voice(&self, settings: ActiveVoiceSettings) -> Result<(), String> {
         let mut voice = self.voice.lock().map_err(|_| "语音设置锁中毒".to_owned())?;
         let session = self
-            .session
+            .connection
             .lock()
             .map_err(|_| "会话状态锁中毒".to_owned())?;
-        if let Some(session) = session.as_ref().filter(|session| !session.is_finished()) {
+        if let Some(session) = session
+            .session
+            .as_ref()
+            .filter(|session| !session.is_finished())
+        {
             if voice.mode != settings.mode {
                 session.ptt_input().reset();
             }
@@ -139,46 +147,22 @@ impl AppState {
         mut cfg: Config,
         events: Channel<Event>,
         app: AppHandle,
-        generation: u64,
+        signals: &Arc<supervisor::Signals>,
         local: SharedLocalSettings,
-    ) -> Option<Arc<crate::session::Watcher>> {
-        let voice = self.voice.lock().ok()?;
-        let mut slot = self.session.lock().ok()?;
-        if self.generation() != generation || self.is_stopping() {
-            return None;
-        }
-        voice.apply(&mut cfg);
-        let session = Session::start(cfg, events, app, Arc::clone(&self.signals), local);
-        let watcher = session.watcher();
-        *slot = Some(session);
-        Some(watcher)
-    }
-
-    /// 取走该连接代次的会话。调用方须在锁释放后等待会话退出。
-    fn take_session(&self, generation: u64) -> Result<Option<Session>, String> {
+    ) -> Result<Option<Arc<crate::session::Watcher>>, String> {
+        let voice = self.voice.lock().map_err(|_| "语音设置锁中毒".to_owned())?;
         let mut slot = self
-            .session
+            .connection
             .lock()
             .map_err(|_| "会话状态锁中毒".to_owned())?;
-        if self.generation() != generation {
+        if !Arc::ptr_eq(&slot.signals, signals) || signals.stopping() {
             return Ok(None);
         }
-        Ok(slot.take())
-    }
-
-    /// 换代次后旧监督线程不再动当前会话。
-    pub(crate) fn generation(&self) -> u64 {
-        self.signals.generation()
-    }
-
-    /// 用户要断开。
-    pub(crate) fn is_stopping(&self) -> bool {
-        self.signals.stopping()
-    }
-
-    /// 取走「立即重试」这一次请求。
-    pub(crate) fn take_retry_now(&self) -> bool {
-        self.signals.take_retry_now()
+        voice.apply(&mut cfg);
+        let session = Session::start(cfg, events, app, Arc::clone(signals), local)?;
+        let watcher = session.watcher();
+        slot.session = Some(session);
+        Ok(Some(watcher))
     }
 }
 
@@ -198,6 +182,29 @@ pub struct ConnectRequest {
     /// 上行语音设置。界面一进来就是「语音激活」，所以这个值要跟着连接一起
     /// 下去——不能等用户去设置页点一下才开始门控。
     pub voice: Option<VoiceSettings>,
+    /// 设备和处理档在打开流时生效。
+    pub audio: Option<AudioSettings>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AudioSettings {
+    mic: Option<String>,
+    speaker: Option<String>,
+    chain: Option<String>,
+}
+
+impl AudioSettings {
+    fn apply(self, cfg: &mut Config) -> Result<(), String> {
+        cfg.mic = self.mic.filter(|selector| !selector.is_empty());
+        cfg.speaker = self.speaker.filter(|selector| !selector.is_empty());
+        if let Some(chain) = self.chain {
+            if !hushsquad_client::audio::available_chains().contains(&chain.as_str()) {
+                return Err(format!("当前版本无法使用此处理档：{chain}"));
+            }
+            cfg.chain = chain;
+        }
+        Ok(())
+    }
 }
 
 /// 上行语音设置。字段名与 `ui/src/lib/ipc.ts` 的 `VoiceSettings` 一致。
@@ -272,14 +279,12 @@ pub enum Identity {
 impl ConnectRequest {
     /// 变成客户端的配置。
     fn into_config(self) -> Result<Config, String> {
-        let addr = self.addr.trim().to_owned();
-        if addr.is_empty() {
-            return Err("服务器地址不能为空".to_owned());
-        }
+        let addr = hushsquad_client::config::normalize_server_address(&self.addr)?;
         // 界面模式：不打印统计行、不打印设备清单（控制台是给开发者的），
         // 但保留 5 s 一次的打点 —— 网络面板的 RTT 就来自它。
         let mut cfg = Config {
             quiet: true,
+            prompt_password: false,
             stats_interval: None,
             probe_interval: Some(std::time::Duration::from_secs(5)),
             // 产品默认是语音激活（命令行默认常开，见 config.rs 的说明）。
@@ -289,11 +294,18 @@ impl ConnectRequest {
         if let Some(voice) = self.voice {
             voice.parse()?.apply(&mut cfg);
         }
+        if let Some(audio) = self.audio {
+            audio.apply(&mut cfg)?;
+        }
         cfg.server = addr;
         match self.identity {
             Identity::Anonymous => cfg.anonymous = true,
             Identity::Account { user, password } => {
-                cfg.user = user;
+                let user = user.trim();
+                if user.is_empty() {
+                    return Err("用户名不能为空".to_owned());
+                }
+                cfg.user = user.to_owned();
                 cfg.password = password;
             }
         }
@@ -303,7 +315,7 @@ impl ConnectRequest {
 
 /// 连服务器并进默认频道。握手在后台线程上做，进度经 `events` 推回来。
 ///
-/// 已经有会话时先停掉它（最多等 2 秒）。
+/// 已经有会话时先取消它，再启动新会话。
 #[tauri::command]
 pub async fn connect(
     app: AppHandle,
@@ -313,86 +325,74 @@ pub async fn connect(
 ) -> Result<(), String> {
     let inner = state.inner().clone();
     let cfg = request.into_config()?;
-    let supervisor_events = events.clone();
-    // 监督线程复用连接参数，重连时再应用当前语音设置。
     let cfg_for_watch = cfg.clone();
-    let for_blocking = inner.clone();
-    let for_blocking_app = app.clone();
-    // 新会话一开就把代次加一：上一条监督线程看到代次变了会自己退场，
-    // 免得用户手动重连之后有两条线程抢着起会话。
-    let generation = inner.signals.bump();
-    inner.signals.set_stopping(false);
-    inner.signals.set_suppress_errors(false);
-    let _ = inner.take_retry_now();
-    let signals = Arc::clone(&inner.signals);
+    let supervisor_events = events.clone();
+    let signals = Arc::new(supervisor::Signals::default());
     let local = SharedLocalSettings::default();
-    let session_local = Arc::clone(&local);
-    let watcher = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
-        // 旧会话可能正在同步全局热键，需要读取会话和语音设置。不能持锁等待它退出。
-        if let Some(previous) = for_blocking.take_session(generation)? {
-            previous.stop();
-        }
-        let mut voice = for_blocking
+    let watcher = {
+        let mut voice = inner
             .voice
             .lock()
             .map_err(|_| "语音设置锁中毒".to_owned())?;
-        let mut slot = for_blocking
-            .session
+        let mut slot = inner
+            .connection
             .lock()
             .map_err(|_| "会话状态锁中毒".to_owned())?;
-        if for_blocking.generation() != generation || for_blocking.is_stopping() {
-            return Err("连接已取消".to_owned());
+        slot.signals.stop();
+        if let Some(previous) = slot.session.take() {
+            previous.stop();
         }
         *voice = ActiveVoiceSettings::from(&cfg);
-        let session = Session::start(cfg, events, for_blocking_app, signals, session_local);
+        slot.signals = Arc::clone(&signals);
+        let session = Session::start(
+            cfg,
+            events,
+            app.clone(),
+            Arc::clone(&signals),
+            Arc::clone(&local),
+        )?;
         let watcher = session.watcher();
-        *slot = Some(session);
-        Ok(watcher)
-    })
-    .await
-    .map_err(|error| format!("起会话失败：{error}"))??;
-
-    // 掉线之后自动重连（B2）：监督线程看着这条会话，断了就重起一条。
+        slot.session = Some(session);
+        watcher
+    };
     supervisor::watch(
-        inner.clone(),
+        inner,
         cfg_for_watch,
         supervisor_events,
         watcher,
-        generation,
+        signals,
         app,
         local,
     );
     Ok(())
 }
 
-/// 断开。最多等 2 秒，等不到就不等了（界面不该被一个卡住的握手冻住）。
+/// 取消正在连接的会话，或者断开已经建立的会话。
 #[tauri::command]
 pub async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let inner = state.inner().clone();
-    // 先告诉监督线程「别重连了」，再停会话：反过来的话它会看到会话结束、
-    // 以为掉线了，立刻起一条新的。
-    let generation = inner.generation();
-    inner.signals.set_stopping(true);
-    let for_blocking = inner.clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        if let Some(session) = for_blocking.take_session(generation)? {
+    let inner = state.inner();
+    {
+        let mut slot = inner
+            .connection
+            .lock()
+            .map_err(|_| "会话状态锁中毒".to_owned())?;
+        slot.signals.stop();
+        if let Some(session) = slot.session.take() {
             session.stop();
         }
-        Ok(())
-    })
-    .await
-    .map_err(|error| format!("停会话失败：{error}"))??;
-    // 会话没了，热键也该收回去（否则那个键在别的程序里会继续被吃掉）。
-    ptt::sync(&app, &inner)
+    }
+    crate::ptt::sync_after_session_change(&app);
+    Ok(())
 }
 
-/// 立刻重连，不等退避睡完（界面上那颗「立即重试」）。
-///
-/// 只是把监督线程的闹钟拨快：真正起会话的仍然是它，所以不会出现两条线程抢着连。
-/// 没有在重连时调它也不报错——那是界面上的按钮被点快了，不是错误。
+/// 立刻重连，不等退避睡完。
 #[tauri::command]
 pub fn reconnect(state: State<'_, AppState>) -> Result<(), String> {
-    state.inner().signals.request_retry();
+    let slot = state
+        .connection
+        .lock()
+        .map_err(|_| "会话状态锁中毒".to_owned())?;
+    slot.signals.request_retry();
     Ok(())
 }
 
@@ -574,59 +574,80 @@ pub fn set_user_perms(state: State<'_, AppState>, user_id: u32, perms: u64) -> R
 
 // ---------------------------------------------------------------- 频道结构（P7-2）
 
+async fn submit_channel_edit(state: &AppState, edit: ChannelEdit) -> Result<(), String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state.send(Command::ChannelEdit { edit, reply })?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), result)
+        .await
+        .map_err(|_| "等待频道编辑结果超时".to_owned())?
+        .map_err(|_| "会话结束，未收到频道编辑结果".to_owned())?
+}
+
 /// 新建频道（需要 `CREATE_CHANNEL`）。`max_users = 0` 表示用服务器默认。
 #[tauri::command]
-pub fn create_channel(
+pub async fn create_channel(
     state: State<'_, AppState>,
     parent_id: u32,
     name: String,
     flags: u64,
     max_users: u32,
 ) -> Result<(), String> {
-    state.send(Command::CreateChannel {
-        parent_id,
-        name,
-        flags,
-        max_users,
-    })
+    submit_channel_edit(
+        &state,
+        ChannelEdit::Create {
+            parent_id,
+            name,
+            flags,
+            max_users,
+        },
+    )
+    .await
 }
 
 /// 改名 / 人数上限 / 标志位（需要 `MANAGE_CHANNEL`）。`None` 表示不改这一项。
 #[tauri::command]
-pub fn update_channel(
+pub async fn update_channel(
     state: State<'_, AppState>,
     channel_id: u32,
     name: Option<String>,
     max_users: Option<u32>,
     flags: Option<u64>,
 ) -> Result<(), String> {
-    state.send(Command::UpdateChannel {
-        channel_id,
-        name,
-        max_users,
-        flags,
-    })
+    submit_channel_edit(
+        &state,
+        ChannelEdit::Update {
+            channel_id,
+            name,
+            max_users,
+            flags,
+        },
+    )
+    .await
 }
 
 /// 把频道移到另一个父级的第 `position` 位（需要 `MANAGE_CHANNEL`）。
 #[tauri::command]
-pub fn move_channel(
+pub async fn move_channel(
     state: State<'_, AppState>,
     channel_id: u32,
     parent_id: u32,
     position: u32,
 ) -> Result<(), String> {
-    state.send(Command::MoveChannel {
-        channel_id,
-        parent_id,
-        position,
-    })
+    submit_channel_edit(
+        &state,
+        ChannelEdit::Move {
+            channel_id,
+            parent_id,
+            position,
+        },
+    )
+    .await
 }
 
 /// 删除频道（连同子树，需要 `MANAGE_CHANNEL`）。服务器会拒绝删「里面还有人的」。
 #[tauri::command]
-pub fn delete_channel(state: State<'_, AppState>, channel_id: u32) -> Result<(), String> {
-    state.send(Command::DeleteChannel { channel_id })
+pub async fn delete_channel(state: State<'_, AppState>, channel_id: u32) -> Result<(), String> {
+    submit_channel_edit(&state, ChannelEdit::Delete { channel_id }).await
 }
 
 // ---------------------------------------------------------------- 信任
@@ -638,12 +659,10 @@ pub fn delete_channel(state: State<'_, AppState>, channel_id: u32) -> Result<(),
 #[tauri::command]
 pub fn forget_trust(addr: String) -> Result<(), String> {
     let store = hushsquad_client::local::open(None)?;
+    let addr = hushsquad_client::config::normalize_server_address(&addr)?;
     store
         .forget(&addr)
-        .map_err(|error| format!("忘掉指纹失败：{error}"))?;
-    store
-        .forget_server_token(&addr)
-        .map_err(|error| format!("忘掉免密 token 失败：{error}"))?;
+        .map_err(|error| format!("忘掉指纹和免密凭据失败：{error}"))?;
     Ok(())
 }
 
@@ -654,41 +673,59 @@ pub fn forget_trust(addr: String) -> Result<(), String> {
 pub struct Device {
     /// 设备名（cpal 给的名字，用户就是按它认设备的）。
     pub name: String,
+    /// 精确选择设备的标识。
+    pub selector: Option<String>,
     /// 是不是系统默认设备。
     pub is_default: bool,
     /// 支持的采样率（人读的一句话）。
     pub rates: String,
+    /// 有可用的 48 kHz 语音配置。
+    pub supports_48k: bool,
 }
 
-/// 输入 / 输出两组设备。
+/// 输入 / 输出两组设备与本构建支持的处理档。
 #[derive(Debug, Serialize)]
 pub struct Devices {
     /// 输入（麦克风）。
     pub inputs: Vec<Device>,
     /// 输出（扬声器）。
     pub outputs: Vec<Device>,
+    /// 可用处理档。
+    pub available_chains: Vec<&'static str>,
 }
 
 /// 列设备。不需要登录，进设置页时就能调。
 #[tauri::command]
-pub fn list_devices() -> Result<Devices, String> {
-    let devices = audio_io::list_devices().map_err(|error| error.to_string())?;
-    let collect = |list: &[audio_io::DeviceInfo], input: bool| {
-        list.iter()
-            .map(|device| Device {
-                name: device.name.clone(),
-                is_default: device.is_default,
-                rates: audio_io::rate_ranges(Some(&device.name), input).map_or_else(
-                    |_| "采样率：读不出来".to_owned(),
-                    |ranges| hushsquad_client::audio::describe_rates(&ranges),
-                ),
-            })
-            .collect()
-    };
-    Ok(Devices {
-        inputs: collect(&devices.inputs, true),
-        outputs: collect(&devices.outputs, false),
+pub async fn list_devices() -> Result<Devices, String> {
+    tokio::task::spawn_blocking(|| {
+        let devices = audio_io::list_devices().map_err(|error| error.to_string())?;
+        let collect = |list: Vec<audio_io::DeviceInfo>, input: bool| {
+            list.into_iter()
+                .map(|device| {
+                    let query = device.selector.as_deref().or(Some(&device.name));
+                    let rates = audio_io::rate_ranges(query, input).map_or_else(
+                        |_| "采样率：读不出来".to_owned(),
+                        |ranges| hushsquad_client::audio::describe_rates(&ranges),
+                    );
+                    let supports_48k = audio_io::supports_voice_rate(query, input).unwrap_or(false);
+                    Device {
+                        name: device.name,
+                        selector: device.selector,
+                        is_default: device.is_default,
+                        rates,
+                        supports_48k,
+                    }
+                })
+                .collect()
+        };
+        Ok(Devices {
+            inputs: collect(devices.inputs, true),
+            outputs: collect(devices.outputs, false),
+            available_chains: hushsquad_client::audio::available_chains(),
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 // ---------------------------------------------------------------- 自检
@@ -708,6 +745,62 @@ pub fn selftest(kind: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_account_requires_a_username_and_never_prompts_on_stdin() {
+        let request = |user: &str| ConnectRequest {
+            addr: " LOCALHOST ".to_owned(),
+            identity: Identity::Account {
+                user: user.to_owned(),
+                password: String::new(),
+            },
+            voice: None,
+            audio: None,
+        };
+        assert!(request(" ").into_config().is_err());
+        let cfg = request("alice").into_config().unwrap();
+        assert_eq!(cfg.server, "localhost:64738");
+        assert_eq!(cfg.user, "alice");
+        assert!(!cfg.is_anonymous());
+        assert!(!cfg.prompt_password);
+    }
+
+    #[test]
+    fn desktop_audio_selection_is_applied_on_connection() {
+        let request = |audio| ConnectRequest {
+            addr: "localhost".to_owned(),
+            identity: Identity::Anonymous,
+            voice: None,
+            audio,
+        };
+        let defaults = request(None).into_config().unwrap();
+        assert_eq!(defaults.mic, None);
+        assert_eq!(defaults.speaker, None);
+        assert_eq!(defaults.chain, "highpass,rnn,agc2");
+
+        let selected = request(Some(AudioSettings {
+            mic: Some("id:wasapi:selected-input".to_owned()),
+            speaker: Some("id:wasapi:selected-output".to_owned()),
+            chain: Some("none".to_owned()),
+        }))
+        .into_config()
+        .unwrap();
+        assert_eq!(selected.mic.as_deref(), Some("id:wasapi:selected-input"));
+        assert_eq!(
+            selected.speaker.as_deref(),
+            Some("id:wasapi:selected-output")
+        );
+        assert_eq!(selected.chain, "none");
+        assert!(
+            request(Some(AudioSettings {
+                mic: None,
+                speaker: None,
+                chain: Some("not-a-tier".to_owned()),
+            }))
+            .into_config()
+            .is_err()
+        );
+    }
 
     #[test]
     fn reconnect_applies_voice_settings_changed_during_backoff() {

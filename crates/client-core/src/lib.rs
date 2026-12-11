@@ -65,6 +65,11 @@ pub enum ClientAction {
         /// 确认加入的频道。
         channel_id: u32,
     },
+    /// 服务器确认了本会话发起的频道编辑。
+    ChannelEditConfirmed {
+        /// 原请求 ID。
+        request_id: u64,
+    },
     /// 服务器报错。
     ServerError {
         /// 原请求 ID。0 表示服务器主动发来的错误。
@@ -100,6 +105,34 @@ pub struct AccountEntry {
     pub online: bool,
 }
 
+impl From<pb::UserEntry> for AccountEntry {
+    fn from(entry: pb::UserEntry) -> Self {
+        Self {
+            user_id: entry.user_id,
+            username: entry.username,
+            perms: entry.perms,
+            anonymous: entry.anonymous,
+            online: entry.online,
+        }
+    }
+}
+
+fn invalid_users_page(request_id: u64) -> ClientAction {
+    ClientAction::ServerError {
+        request_id,
+        code: pb::ErrorCode::Internal as u32,
+        message: "账号列表分页顺序无效".to_owned(),
+        fatal: false,
+    }
+}
+
+#[derive(Debug)]
+struct UserPages {
+    request_id: u64,
+    after: u32,
+    entries: Vec<AccountEntry>,
+}
+
 /// 收到一个语音面报文之后的解读结果。
 #[derive(Debug)]
 pub enum Incoming<'a> {
@@ -107,7 +140,7 @@ pub enum Incoming<'a> {
     Voice {
         /// 谁说的。
         sender_id: u32,
-        /// 序号。
+        /// 用于认证和重放保护的包序号。媒体序号见 [`protocol::voice::media_sequence`]。
         seq: u32,
         /// 48 kHz 采样计数。
         timestamp: u32,
@@ -118,10 +151,7 @@ pub enum Incoming<'a> {
     Silence {
         /// 谁。
         sender_id: u32,
-        /// 这个标记占用的序号。
-        ///
-        /// 它**占一个序号**是刻意的：接收端按序号空洞数丢包，不占的话一段静默会变成
-        /// 几百个「丢包」。拿到序号之后接收端就能把空洞推过去而不记账。
+        /// 这个标记的加密序号。旧发送端用它修正包序号统计，独立媒体时钟无需推进。
         seq: u32,
     },
     /// 绑定成功，顺带给了服务器时间。
@@ -183,12 +213,17 @@ pub struct Client {
     voice_port: u16,
     keys: VoiceKeys,
     next_seq: u32,
+    next_media_timestamp: u32,
     /// 每个 sender 一个防重放窗口（含服务器自己的 `sender_id = 0`）。
     replay: BTreeMap<u32, ReplayWindow>,
     request_id: u64,
     /// 本端时间与服务器时间的差值（毫秒），仅用于显示。
     server_time_offset_ms: Option<i64>,
     caps: u64,
+    agreed_caps: u64,
+    user_pages: Option<UserPages>,
+    has_channel_snapshot: bool,
+    max_channel_users: u32,
 }
 
 impl Default for Client {
@@ -214,10 +249,19 @@ impl Client {
             voice_port: 0,
             keys: VoiceKeys::zeroed(),
             next_seq: 0,
+            next_media_timestamp: protocol::voice::MEDIA_TIMESTAMP_ORIGIN,
             replay: BTreeMap::new(),
             request_id: 1,
             server_time_offset_ms: None,
-            caps: caps::RED | caps::DTX | caps::STATS,
+            caps: caps::RED
+                | caps::DTX
+                | caps::STATS
+                | caps::CONTROL_PAGING
+                | caps::CHANNEL_EDIT_RESULTS,
+            agreed_caps: 0,
+            user_pages: None,
+            has_channel_snapshot: false,
+            max_channel_users: protocol::DEFAULT_CHANNEL_USERS,
         }
     }
 
@@ -231,6 +275,24 @@ impl Client {
     #[must_use]
     pub const fn roster(&self) -> &Roster {
         &self.roster
+    }
+
+    /// 是否收到完整频道快照（包括空快照）。
+    #[must_use]
+    pub const fn has_channel_snapshot(&self) -> bool {
+        self.has_channel_snapshot
+    }
+
+    /// 当前服务器公布的频道人数上限。
+    #[must_use]
+    pub const fn max_channel_users(&self) -> u32 {
+        self.max_channel_users
+    }
+
+    /// 服务器是否会逐请求确认频道编辑。
+    #[must_use]
+    pub const fn supports_channel_edit_results(&self) -> bool {
+        self.agreed_caps & caps::CHANNEL_EDIT_RESULTS != 0
     }
 
     /// 服务器分配的会话 id。
@@ -397,12 +459,62 @@ impl Client {
 
     /// 请求账号列表（需要 `ADMIN`）。
     pub fn list_users(&mut self) -> ClientAction {
+        self.user_pages = None;
+        if self.agreed_caps & caps::CONTROL_PAGING != 0 {
+            return self.request_users_page(0, Vec::new());
+        }
         let request_id = self.next_request_id();
         ClientAction::Send(ControlMessage {
             protocol: PROTOCOL_VERSION,
             request_id,
             kind: Some(Kind::ListUsers(pb::ListUsers {})),
         })
+    }
+
+    fn request_users_page(&mut self, after: u32, entries: Vec<AccountEntry>) -> ClientAction {
+        let request_id = self.next_request_id();
+        self.user_pages = Some(UserPages {
+            request_id,
+            after,
+            entries,
+        });
+        ClientAction::Send(ControlMessage {
+            protocol: PROTOCOL_VERSION,
+            request_id,
+            kind: Some(Kind::ListUsersPage(pb::ListUsersPage {
+                after_user_id: after,
+            })),
+        })
+    }
+
+    fn receive_users_page(
+        &mut self,
+        request_id: u64,
+        page: pb::UserListPage,
+    ) -> Option<ClientAction> {
+        if !self
+            .user_pages
+            .as_ref()
+            .is_some_and(|pending| pending.request_id == request_id)
+        {
+            return None;
+        }
+        let mut pending = self.user_pages.take()?;
+        let mut last = pending.after;
+        for entry in page.users {
+            if entry.user_id <= last {
+                return Some(invalid_users_page(request_id));
+            }
+            last = entry.user_id;
+            pending.entries.push(entry.into());
+        }
+        match page.next_after_user_id {
+            0 => Some(ClientAction::UserList(pending.entries)),
+            next if next == last && next > pending.after => {
+                Some(self.request_users_page(next, pending.entries))
+            }
+            _ => Some(invalid_users_page(request_id)),
+        }
     }
 
     /// 改某个账号的权限位（需要 `ADMIN`，且授予的位必须是自己的子集）。
@@ -517,10 +629,9 @@ impl Client {
     }
 
     /// 喂入控制面字节流，取出所有已完成的动作。
-    pub fn on_bytes(&mut self, bytes: &[u8]) -> Result<Vec<ClientAction>, ControlError> {
-        self.framer.push(bytes)?;
+    pub fn on_bytes(&mut self, mut bytes: &[u8]) -> Result<Vec<ClientAction>, ControlError> {
         let mut actions = Vec::new();
-        while let Some(msg) = self.framer.poll_frame()? {
+        while let Some(msg) = self.framer.consume(&mut bytes)? {
             actions.extend(self.on_message(msg));
         }
         Ok(actions)
@@ -530,10 +641,22 @@ impl Client {
     pub fn on_message(&mut self, msg: ControlMessage) -> Vec<ClientAction> {
         let mut actions = Vec::new();
         if self.roster.apply(&msg) {
+            if matches!(
+                msg.kind,
+                Some(Kind::ChannelSync(_) | Kind::ChannelSyncPart(_))
+            ) {
+                self.has_channel_snapshot = true;
+            }
             actions.push(ClientAction::RosterChanged);
         }
         match msg.kind {
             Some(Kind::ServerHello(hello)) => {
+                self.agreed_caps = hello.caps & self.caps;
+                self.max_channel_users = hello
+                    .limits
+                    .map(|limits| limits.max_channel_users)
+                    .filter(|users| (1..=protocol::MAX_CHANNEL_USERS).contains(users))
+                    .unwrap_or(protocol::DEFAULT_CHANNEL_USERS);
                 self.session_id = hello.session_id;
                 self.sender_id = hello.sender_id;
                 self.voice_host = hello.voice_host;
@@ -578,7 +701,20 @@ impl Client {
                     });
                 }
             }
+            Some(Kind::ChannelEditResult(_)) => {
+                actions.push(ClientAction::ChannelEditConfirmed {
+                    request_id: msg.request_id,
+                });
+            }
             Some(Kind::Error(err)) => {
+                if err.fatal
+                    || self
+                        .user_pages
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id == msg.request_id)
+                {
+                    self.user_pages = None;
+                }
                 if err.fatal {
                     self.state = ClientState::Closed;
                 }
@@ -596,20 +732,13 @@ impl Client {
                 // 只记 RTT 用的原始时间戳；RTT 由调用方用它自己的时钟算。
                 let _ = pong.ts_us;
             }
-            Some(Kind::UserList(list)) => {
-                // 账号列表不改变任何镜像（别人的权限 v1 不下发），只往上传给外壳。
+            Some(Kind::UserList(list)) if self.agreed_caps & caps::CONTROL_PAGING == 0 => {
                 actions.push(ClientAction::UserList(
-                    list.users
-                        .into_iter()
-                        .map(|entry| AccountEntry {
-                            user_id: entry.user_id,
-                            username: entry.username,
-                            perms: entry.perms,
-                            anonymous: entry.anonymous,
-                            online: entry.online,
-                        })
-                        .collect(),
+                    list.users.into_iter().map(AccountEntry::from).collect(),
                 ));
+            }
+            Some(Kind::UserListPage(page)) => {
+                actions.extend(self.receive_users_page(msg.request_id, page));
             }
             _ => {}
         }
@@ -659,10 +788,10 @@ impl Client {
             channel_epoch: self.channel_epoch(),
             sender_id: self.sender_id,
             seq,
-            timestamp: seq.wrapping_mul(protocol::FRAME_SAMPLES),
+            timestamp: self.next_media_timestamp,
             opus_len: opus.len() as u16,
         };
-        seal::seal_packet(&self.keys.c2s, header, opus, out)
+        self.seal_media(header, opus, out)
     }
 
     /// 加密一帧「带冗余」的语音（当前帧 ++ 上一帧副本）。
@@ -679,16 +808,29 @@ impl Client {
             channel_epoch: self.channel_epoch(),
             sender_id: self.sender_id,
             seq,
-            timestamp: seq.wrapping_mul(protocol::FRAME_SAMPLES),
+            timestamp: self.next_media_timestamp,
             opus_len: opus.len() as u16,
         };
         let mut body = Vec::with_capacity(opus.len() + red.len());
         body.extend_from_slice(opus);
         body.extend_from_slice(red);
-        seal::seal_packet(&self.keys.c2s, header, &body, out)
+        self.seal_media(header, &body, out)
     }
 
-    /// 加密一个静音边界包。
+    fn seal_media(
+        &mut self,
+        header: VoiceHeader,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        let len = seal::seal_packet(&self.keys.c2s, header, payload, out)?;
+        self.next_media_timestamp = self
+            .next_media_timestamp
+            .wrapping_add(protocol::FRAME_SAMPLES);
+        Ok(len)
+    }
+
+    /// 加密一个静音边界包。保活占用加密序号，媒体时间戳保留给下一帧语音。
     pub fn encode_silence(&mut self, out: &mut [u8]) -> Result<usize, CryptoError> {
         let seq = self.take_seq();
         let header = VoiceHeader {
@@ -697,7 +839,7 @@ impl Client {
             channel_epoch: self.channel_epoch(),
             sender_id: self.sender_id,
             seq,
-            timestamp: seq.wrapping_mul(protocol::FRAME_SAMPLES),
+            timestamp: self.next_media_timestamp,
             opus_len: 0,
         };
         seal::seal_packet(&self.keys.c2s, header, &[], out)

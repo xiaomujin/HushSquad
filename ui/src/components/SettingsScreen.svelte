@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { backend } from '../lib/backend';
-  import { ROLES, roleOf } from '../lib/ipc';
+  import { ROLES, roleOf, type AudioDevices, type AudioStream } from '../lib/ipc';
   import { app, PERM } from '../lib/state.svelte';
 
   let { onclose }: { onclose: () => void } = $props();
@@ -30,13 +31,39 @@
     }
   }
 
-  type Tier = { id: string; name: string; desc: string; latency: string; cpu: string };
+  type Tier = { id: string; name: string; desc: string; latency: string };
   const tiers: Tier[] = [
-    { id: 'none', name: '直通', desc: '只做编码。用来对比、排查问题。', latency: '0 ms', cpu: '0.00 ms/帧' },
-    { id: 'highpass,agc2', name: '高通 + AGC2', desc: '去掉低频隆隆声，把电平拉平。无降噪。', latency: '0 ms', cpu: '0.03 ms/帧' },
-    { id: 'highpass,rnn,agc2', name: '+ RNNoise', desc: '压键盘、风扇、椅擦。10 ms 算法延迟。', latency: '10 ms', cpu: '0.08 ms/帧' },
-    { id: 'highpass,dfn3,agc2', name: '+ DFN3', desc: '质量档。桌面专属，跑在工作线程上。', latency: '30 + 20 ms', cpu: '0.42 ms/帧' },
+    { id: 'none', name: '直通', desc: '只做编码。用来对比、排查问题。', latency: '0 ms' },
+    { id: 'highpass,agc2', name: '高通 + AGC2', desc: '去掉低频隆隆声，把电平拉平。无降噪。', latency: '0 ms' },
+    { id: 'highpass,rnn,agc2', name: '+ RNNoise', desc: '压键盘、风扇、椅擦。', latency: '10 ms' },
+    { id: 'highpass,dfn3,agc2', name: '+ DFN3', desc: '质量档，跑在工作线程上。', latency: '30 + 20 ms' },
   ];
+
+  let devices = $state<AudioDevices | null>(null);
+  let deviceError = $state('');
+  let scanningDevices = $state(false);
+
+  async function refreshDevices(): Promise<void> {
+    if (scanningDevices) return;
+    scanningDevices = true;
+    deviceError = '';
+    try {
+      devices = await backend.listDevices();
+    } catch (error) {
+      devices = null;
+      deviceError = String(error);
+    } finally {
+      scanningDevices = false;
+    }
+  }
+
+  $effect(() => {
+    if (app.settingsTab === 'audio') untrack(() => void refreshDevices());
+  });
+
+  function describeStream(stream: AudioStream | null | undefined): string {
+    return stream ? `${stream.name} · ${stream.sample_rate / 1000} kHz · ${stream.channels} 声道` : '未打开';
+  }
 
   const modes = [
     { id: 'vad', label: '语音激活' },
@@ -229,38 +256,66 @@
 
       <div class="group">
         <div class="g-h">设备</div>
-        <div class="field">
-          <span class="lb">麦克风</span>
-          <div class="sel">Microphone (USB Condenser Microphone) <span class="ok">48 kHz ✓</span><span class="chev">▾</span></div>
-        </div>
-        <div class="field">
-          <span class="lb">扬声器</span>
-          <div class="sel">扬声器 (Realtek(R) Audio) <span class="ok">48 kHz ✓</span><span class="chev">▾</span></div>
-        </div>
+        {#each [{ id: 'mic', label: '麦克风', list: devices?.inputs ?? [], stream: app.audio?.input, fault: app.audio?.input_fault },
+                { id: 'speaker', label: '扬声器', list: devices?.outputs ?? [], stream: app.audio?.output, fault: app.audio?.output_fault }] as direction (direction.id)}
+          {@const selector = direction.id === 'mic' ? app.mic : app.speaker}
+          {@const systemDefault = direction.list.find((device) => device.is_default)}
+          <div class="field">
+            <label class="lb" for={direction.id}>{direction.label}</label>
+            <select
+              class="sel"
+              id={direction.id}
+              value={selector ?? ''}
+              onchange={(event) => {
+                const value = event.currentTarget.value || null;
+                if (direction.id === 'mic') app.mic = value;
+                else app.speaker = value;
+              }}
+            >
+              <option value="">系统默认{systemDefault ? ` · ${systemDefault.name}` : ''}</option>
+              {#if selector && !direction.list.some((device) => device.selector === selector)}
+                <option value={selector} disabled>已选设备当前不可用</option>
+              {/if}
+              {#each direction.list as device}
+                <option value={device.selector ?? ''} disabled={!device.selector || !device.supports_48k}>
+                  {device.name}（{device.rates}）{device.supports_48k ? '' : ' · 无可用的 48 kHz 配置'}
+                </option>
+              {/each}
+            </select>
+          </div>
+          <div class="field">
+            <span class="lb"></span>
+            <div class="tiny">
+              本次会话：{describeStream(direction.stream)}
+              {#if direction.fault}
+                <div class="warn" role="alert">设备流失效：{direction.fault.message}。请选择可用设备后重新连接。</div>
+              {/if}
+            </div>
+          </div>
+        {/each}
         <div class="field">
           <span class="lb"></span>
-          <div class="tiny">
-            这台机器的声学环回实测 <span class="mono">175 ms</span>，其中约 <span class="mono">139 ms</span> 来自麦克风本身，
-            与我们无关。非 48 kHz 设备会被拒绝，不做静默重采样。
-          </div>
+          <button class="btn" onclick={() => void refreshDevices()} disabled={scanningDevices}>
+            {scanningDevices ? '正在扫描…' : '刷新设备'}
+          </button>
+          {#if deviceError}<span class="tiny warn" role="alert">枚举设备失败：{deviceError}</span>{/if}
         </div>
+        <div class="tiny">设备需要支持 48 kHz。设备和处理档选项在下次手动连接时生效。</div>
       </div>
 
       <div class="group">
         <div class="g-h">处理档（上行）</div>
         <div class="cards">
           {#each tiers as t (t.id)}
-            <button class="card" class:on={app.chain === t.id} onclick={() => (app.chain = t.id)}>
-              <div class="t">{t.name}{#if t.id === 'highpass,rnn,agc2'}<span class="badge you">默认</span>{/if}</div>
+            {@const available = devices?.available_chains.includes(t.id) ?? false}
+            <button class="card" class:on={app.chain === t.id} disabled={!available} onclick={() => (app.chain = t.id)}>
+              <div class="t">{t.name}{#if devices && !available}<span class="badge">当前版本不可用</span>{/if}</div>
               <div class="d">{t.desc}</div>
-              <div class="m">
-                <span><em>延迟</em>{t.latency}</span>
-                <span><em>CPU</em>{t.cpu}</span>
-              </div>
+              <div class="m"><span><em>算法延迟</em>{t.latency}</span></div>
             </button>
           {/each}
         </div>
-        <div class="tiny">切换做 20 ms 交叉淡化，不爆音。DFN3 多出的 20 ms 是工作线程队列（常数），不是抖动。</div>
+        <div class="tiny">本次会话处理档：{tiers.find((tier) => tier.id === app.audio?.chain)?.name ?? app.audio?.chain ?? '未启用'}。</div>
       </div>
 
       <div class="group">

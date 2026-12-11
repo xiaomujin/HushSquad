@@ -42,6 +42,28 @@ pub const SAMPLE_RATE: u32 = 48_000;
 /// （那里同时依赖两边；`audio-core` 不允许依赖 `protocol`，所以测试放在更上层）。
 pub const FRAME_SAMPLES: u32 = 480;
 
+/// 初始媒体时间戳。旧客户端的 `seq * 480` 时间戳在回绕后仍是 32 的倍数。
+/// 新客户端选择相位 1，转发端无需重新编码即可保留这一标识。
+pub const MEDIA_TIMESTAMP_ORIGIN: u32 = 1;
+
+/// 时间戳是否由独立的媒体时钟生成。
+#[must_use]
+pub const fn has_media_clock(timestamp: u32) -> bool {
+    timestamp % 32 == MEDIA_TIMESTAMP_ORIGIN
+}
+
+/// 提取抖动缓冲使用的 16 位序号。旧发送方使用原有序号。
+#[must_use]
+pub const fn media_sequence(packet_seq: u32, timestamp: u32) -> u16 {
+    if has_media_clock(timestamp) {
+        // 480 = 32 × 15。消除 32 倍因子后，61_167 是 15 在模 2^16 下的乘法逆元。
+        // 时间戳回绕丢掉的高位不影响所取的低 16 位。
+        (timestamp >> 5).wrapping_mul(61_167) as u16
+    } else {
+        packet_seq as u16
+    }
+}
+
 /// flags 位定义。
 pub mod flags {
     /// bit0：载荷后附带上一帧副本（RED）。
@@ -211,7 +233,8 @@ pub struct VoiceHeader {
     pub sender_id: u32,
     /// 每个 sender 每个 key_epoch 从 0 单调递增。
     pub seq: u32,
-    /// 48 kHz 采样计数（回绕按 2^32 处理）。
+    /// 48 kHz 采样计数（回绕按 2^32 处理）。独立时钟只随发送的语音帧推进。
+    /// 旧接收端仍可按原有线格式解码，旧端的丢包估计仍使用加密序号。
     pub timestamp: u32,
     /// 主载荷字节数。**特殊包里它就是载荷长度**（Bind 16 / BindAck 12 / Probe 8），
     /// 不是 Opus 帧长 —— 线格式只有一个长度字段，多一个只会多一处不一致。

@@ -58,12 +58,18 @@ impl Channel {
 
     /// 有效人数上限。
     #[must_use]
-    pub const fn effective_max_users(&self, server_default: u32) -> u32 {
+    pub fn effective_max_users(&self, server_default: u32) -> u32 {
         if self.max_users == 0 {
-            server_default
+            server_default.clamp(1, protocol::MAX_CHANNEL_USERS)
         } else {
-            self.max_users
+            self.max_users.min(protocol::MAX_CHANNEL_USERS)
         }
+    }
+
+    /// 用于存储和频道快照的上限，保留 0 的默认语义。
+    #[must_use]
+    pub fn advertised_max_users(&self) -> u32 {
+        self.max_users.min(protocol::MAX_CHANNEL_USERS)
     }
 
     /// 是不是分组容器（不可加入）。
@@ -87,7 +93,7 @@ mod tests {
     fn room_uses_the_server_default_when_zero() {
         let mut c = Channel::new(1, 0, "大厅");
         c.max_users = 0;
-        assert_eq!(c.effective_max_users(64), 64);
+        assert_eq!(c.effective_max_users(64), protocol::MAX_CHANNEL_USERS);
         c.max_users = 2;
         assert_eq!(c.effective_max_users(64), 2);
         c.members.insert(1);

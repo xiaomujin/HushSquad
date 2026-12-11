@@ -3,6 +3,8 @@
   import { app } from '../lib/state.svelte';
 
   let busy = $state(false);
+  let cancelling = $state(false);
+  let attempt = 0;
   let failure = $state('');
   let info = $state('');
   /** 用账号登录（管理员必须有账号：匿名账号拿不到权限）。 */
@@ -12,11 +14,16 @@
 
   // 发出连接命令后，后台还需完成认证、绑定语音面和进频道。
   const connecting = $derived(
-    busy || app.phase === 'authenticating' || app.phase === 'connected' || app.phase === 'joining',
+    busy || app.phase === 'authenticating',
   );
 
   async function connect(): Promise<void> {
-    if (connecting) return;
+    if (connecting || cancelling) return;
+    if (account && !user.trim()) {
+      failure = '用户名不能为空';
+      return;
+    }
+    const current = ++attempt;
     busy = true;
     failure = '';
     info = '';
@@ -30,13 +37,28 @@
         trust: { kind: 'remember', fingerprint: 'tofu' },
         // 语音设置跟着连接一起下去：界面一进来就是语音激活，不用等用户去设置页点一下。
         voice: app.voice,
+        audio: app.audioSettings,
       });
-      // 密码不留在内存里：下次连接要么从设备 token 免密，要么重新输。
-      password = '';
+      if (current === attempt) password = '';
+    } catch (error) {
+      if (current === attempt) failure = String(error);
+    } finally {
+      if (current === attempt) busy = false;
+    }
+  }
+
+  async function cancel(): Promise<void> {
+    if (cancelling) return;
+    ++attempt;
+    cancelling = true;
+    failure = '';
+    try {
+      await backend.disconnect();
     } catch (error) {
       failure = String(error);
     } finally {
       busy = false;
+      cancelling = false;
     }
   }
 
@@ -45,7 +67,7 @@
     info = '';
     try {
       await backend.forgetTrust(app.addr);
-      info = '已忘掉这台服务器的指纹，再点一次「连接」会重新记住新的。';
+      info = '已忘掉这台服务器的指纹和免密凭据。确认服务器地址后再连接。';
     } catch (error) {
       failure = String(error);
     }
@@ -132,11 +154,15 @@
       <div class="note">{info}</div>
     {/if}
 
-    <button class="btn-primary" onclick={connect} disabled={connecting}>
-      {connecting ? '连接中…' : '连接'}
-    </button>
+    {#if connecting || cancelling}
+      <button class="btn-primary" onclick={cancel} disabled={cancelling}>
+        {cancelling ? '正在取消…' : '取消连接'}
+      </button>
+    {:else}
+      <button class="btn-primary" onclick={connect}>连接</button>
+    {/if}
 
-    {#if failure || app.phase === 'error'}
+    {#if !connecting && !cancelling && (failure || app.phase === 'error')}
       <div class="btns">
         <button class="btn" onclick={forget}>忘掉这台服务器的指纹并重试</button>
       </div>

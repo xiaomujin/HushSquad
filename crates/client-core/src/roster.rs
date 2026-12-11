@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use protocol::ControlMessage;
+use protocol::control::MAX_CHANNEL_SYNC_PARTS;
 use protocol::control::proto as pb;
 use protocol::control::proto::control_message::Kind;
 
@@ -85,11 +86,19 @@ impl From<&pb::UserState> for Member {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+struct PendingSnapshot {
+    next_index: u32,
+    channels: BTreeMap<u32, ChannelInfo>,
+    members: BTreeMap<u32, Member>,
+}
+
 /// 频道 + 成员镜像。
 #[derive(Debug, Default, Clone)]
 pub struct Roster {
     channels: BTreeMap<u32, ChannelInfo>,
     members: BTreeMap<u32, Member>,
+    pending_snapshot: Option<PendingSnapshot>,
     self_user_id: u32,
     /// 自己的权限位图（认证时下发，`PermsChanged` 时更新）。
     ///
@@ -167,10 +176,49 @@ impl Roster {
         }
     }
 
+    fn apply_snapshot_part(&mut self, part: &pb::ChannelSyncPart) -> bool {
+        let Some(snapshot) = &part.snapshot else {
+            self.pending_snapshot = None;
+            return false;
+        };
+        if part.index == 0 {
+            self.pending_snapshot = Some(PendingSnapshot::default());
+        }
+        let Some(mut pending) = self.pending_snapshot.take() else {
+            return false;
+        };
+        if part.index != pending.next_index || part.index as usize >= MAX_CHANNEL_SYNC_PARTS {
+            return false;
+        }
+        pending.channels.extend(
+            snapshot
+                .channels
+                .iter()
+                .map(|channel| (channel.channel_id, ChannelInfo::from(channel))),
+        );
+        pending.members.extend(
+            snapshot
+                .users
+                .iter()
+                .map(|user| (user.user_id, Member::from(user))),
+        );
+        if part.last {
+            self.channels = pending.channels;
+            self.members = pending.members;
+            true
+        } else {
+            pending.next_index += 1;
+            self.pending_snapshot = Some(pending);
+            false
+        }
+    }
+
     /// 应用一条控制面消息，返回是否改动了镜像。
     pub fn apply(&mut self, msg: &ControlMessage) -> bool {
         match &msg.kind {
+            Some(Kind::ChannelSyncPart(part)) => self.apply_snapshot_part(part),
             Some(Kind::ChannelSync(sync)) => {
+                self.pending_snapshot = None;
                 self.channels.clear();
                 self.members.clear();
                 for c in &sync.channels {

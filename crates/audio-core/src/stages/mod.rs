@@ -23,6 +23,16 @@ pub use worker::{DEFAULT_DEPTH, StageWorker, WorkerStage, WorkerStatsSnapshot};
 use crate::Stage;
 use crate::chain::StageKind;
 
+/// 该处理环节是否由当前构建提供。Opus 由独立编码器提供。
+#[must_use]
+pub const fn stage_available(kind: StageKind) -> bool {
+    match kind {
+        StageKind::Highpass | StageKind::Agc2 | StageKind::Rnn => true,
+        StageKind::Dfn3 => cfg!(feature = "denoise-dfn3"),
+        StageKind::Opus => false,
+    }
+}
+
 /// 按档位构造环节。
 ///
 /// 返回 `None` 表示该档位**还没有实现**。`opus` 永远返回 `None`：它是延迟预算里的一行，

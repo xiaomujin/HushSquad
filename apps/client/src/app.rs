@@ -17,27 +17,40 @@
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use audio_core::receive::{IncomingPacket, PcmReceiver, ReceivePath};
-use audio_core::{AudioCodec, GateConfig, TrackControl, TrackSettings, TxGate};
+use audio_core::receive::{IncomingPacket, PcmReceiver};
+use audio_core::{GateConfig, TrackControl, TrackSettings, TxGate};
 use client_core::{Client, ClientAction, ClientState, Incoming, Roster};
 use protocol::ControlMessage;
+use protocol::control::proto::control_message::Kind;
 use protocol::encode_frame;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::client::TlsStream;
 
+#[path = "projection.rs"]
+mod projection;
+#[path = "app_tx.rs"]
+mod tx;
+
+use projection::{channel_views, member_views};
+use tx::{Source, TxPath};
+
+use crate::Cancellation;
 use crate::audio::{Capture, LevelMeter, Playout};
+use crate::channel_edit::PendingChannelEdits;
 use crate::config::{Config, FRAME_MS};
 use crate::control::{self, Trust};
 use crate::host::{
-    AccountView, ChannelView, Command, Host, LocalSettings, MemberView, MetersView, NetView, Phase,
-    PttState, StateView,
+    AccountView, AudioFaultView, AudioView, Command, Host, LocalSettings, MetersView, NetView,
+    Phase, PttState, StateView,
 };
+use crate::receive_track::ReceiveTrack;
 
 /// 收发节奏。
 const TICK: Duration = Duration::from_millis(FRAME_MS);
@@ -45,6 +58,8 @@ const TICK: Duration = Duration::from_millis(FRAME_MS);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 最多同时听几个人（与混音器槽位一致）。
 const PEER_SLOTS: usize = audio_core::MAX_TRACKS;
+const _: () = assert!(PEER_SLOTS + 1 == protocol::MAX_CHANNEL_USERS as usize);
+const LIST_PAGE_INTERVAL: Duration = Duration::from_millis(40);
 /// RTT 样本上限（1 秒一个点 ⇒ 约 8.5 分钟）。
 const RTT_WINDOW: usize = 512;
 // 抖动缓冲的目标延迟区间由 `--jitter-min/--jitter-max` 给（见 config.rs）。
@@ -52,10 +67,7 @@ const RTT_WINDOW: usize = 512;
 const DTX_QUIET_FRAMES: u32 = 30;
 /// 静音门限（约 −70 dBFS）。
 const SILENCE_PEAK: f32 = 3.2e-4;
-/// 门关着的时候，每隔这么多帧补一个「我还活着」的静音标记（200 ms）。
-///
-/// 不发它的话，对方的抖动缓冲会把这段静默数成几百个丢包——界面上那个「丢包」
-/// 数字立刻变成假数。200 ms 一个标记约 1.6 kbps，同时顺手保住了 NAT 映射。
+/// 门关着时每 200 ms 发一个静音标记，维持 UDP 映射并通知收听方。
 const KEEPALIVE_FRAMES: u32 = 20;
 /// 预缓冲最多攒几帧（上限，防止界面传进来一个离谱的值）。
 ///
@@ -153,6 +165,69 @@ impl ChannelJoin {
     }
 }
 
+fn occupied_phase(channel: u32) -> Phase {
+    if channel == 0 {
+        Phase::Connected
+    } else {
+        Phase::InChannel
+    }
+}
+
+/// 一个可覆盖的后续页槽位。给服务端的 50/s 控制限额留出交互请求余量。
+#[derive(Default)]
+struct ListPages {
+    pending: Option<ControlMessage>,
+    next_allowed: Option<Instant>,
+}
+
+impl ListPages {
+    fn defer_continuations(&mut self, mut actions: Vec<ClientAction>) -> Vec<ClientAction> {
+        actions.retain_mut(|action| {
+            if let ClientAction::Send(message) = action
+                && matches!(&message.kind, Some(Kind::ListUsersPage(page)) if page.after_user_id > 0)
+            {
+                self.pending = Some(std::mem::take(message));
+                false
+            } else {
+                true
+            }
+        });
+        actions
+    }
+
+    fn take_due(&mut self, now: Instant) -> Option<ControlMessage> {
+        if self.next_allowed.is_none_or(|deadline| now >= deadline) {
+            self.pending.take()
+        } else {
+            None
+        }
+    }
+
+    fn mark_sent(&mut self, sent: Instant) {
+        self.next_allowed = Some(sent + LIST_PAGE_INTERVAL);
+    }
+}
+
+fn apply_stream_events(
+    device: &str,
+    events: &Receiver<audio_io::StreamEvent>,
+    fault: &mut Option<AudioFaultView>,
+) -> bool {
+    let mut changed = false;
+    for event in events.try_iter() {
+        if let Some(next) = AudioFaultView::from_event(&event) {
+            if fault.as_ref() != Some(&next) {
+                eprintln!("{device}音频流失效（{}）：{}", next.kind, next.message);
+                *fault = Some(next);
+                changed = true;
+            }
+        } else if let audio_io::StreamEvent::Warning { kind, message } = event {
+            eprintln!("{device}音频流警告（{kind}）：{message}");
+        }
+    }
+    changed
+}
+
 #[derive(Clone, Copy)]
 enum PeerMembership {
     Confirmed,
@@ -189,14 +264,12 @@ fn sender_in_room(roster: &Roster, sender_id: u32) -> Option<bool> {
 /// 一个正在说话（或说过话）的对方。
 struct Peer {
     slot: u8,
-    tx: audio_core::receive::PacketSender,
-    path: ReceivePath,
+    rx: ReceiveTrack,
     /// 没有扬声器时 PCM 没人取，由我们自己抽干，否则统计里的「环满丢弃」全是假的。
     drain: Option<PcmReceiver>,
     /// 这一路在混音器里的电平读数（没有扬声器时为 `None`）。
     meter: Option<LevelMeter>,
     track: Option<TrackControl>,
-    packets: u64,
     membership: PeerMembership,
 }
 
@@ -224,134 +297,6 @@ impl Peer {
     fn sync_track_settings(&self, roster: &Roster, local: &LocalSettings, sender_id: u32) {
         if let Some(track) = &self.track {
             track.set_settings(peer_track_settings(roster, local, sender_id));
-        }
-    }
-}
-
-/// 上行音源：真麦克风，或合成正弦音。
-///
-/// 两种音源各带一个编码器，但同一时刻只存在一个（枚举只能选一个变体），
-/// 所以「每帧新建 Opus 编码器」这种事故不会发生。
-enum Source {
-    Capture(Box<Capture>),
-    Tone {
-        tone: Box<crate::audio::Tone>,
-        codec: Box<audio_core::OpusCodec>,
-    },
-}
-
-impl Source {
-    /// 取一帧，附带 VAD 概率和电平。PTT 关闭时不给 DSP 输入麦克风内容。
-    fn pull(&mut self, allow_input: bool) -> Option<(audio_core::Frame, f32, f32)> {
-        match self {
-            Self::Capture(capture) => capture.pull_with_input(allow_input),
-            Self::Tone { tone, .. } => {
-                let frame = tone.pull();
-                let peak = frame.iter().fold(0.0_f32, |acc, s| acc.max(s.abs()));
-                Some((frame, 1.0, peak))
-            }
-        }
-    }
-
-    fn encode(&mut self, frame: &audio_core::Frame, out: &mut [u8]) -> usize {
-        match self {
-            Self::Capture(capture) => capture.encode(frame, out),
-            Self::Tone { codec, .. } => codec.encode(frame, out),
-        }
-    }
-}
-
-/// 上行发送的记账本与缓冲。
-///
-/// 编码器缓冲、包缓冲、七个计数器放在一起，是为了让 [`App::send_voice`] 能**只借
-/// 几个字段**：上行路径里 `source` 已经被借走了，再借整个 `self` 编译器不让。
-struct TxPath {
-    opus: [u8; audio_core::MAX_PACKET_BYTES],
-    packet: [u8; OUT_BUF],
-    /// 发出的语音包数。
-    frames_out: u64,
-    /// 发出的字节数。
-    bytes_out: u64,
-    /// 发送失败次数。
-    send_errors: u64,
-    /// 这一段里真的发出去过。
-    since_emit: bool,
-    /// 被门控拦下（没发）的帧数。
-    gated: u64,
-    /// 补发预缓冲的次数。
-    preroll_flushes: u64,
-    /// 门关着时发出去的保活标记数。
-    keepalives: u64,
-}
-
-impl Default for TxPath {
-    fn default() -> Self {
-        Self {
-            opus: [0; audio_core::MAX_PACKET_BYTES],
-            packet: [0; OUT_BUF],
-            frames_out: 0,
-            bytes_out: 0,
-            send_errors: 0,
-            since_emit: false,
-            gated: 0,
-            preroll_flushes: 0,
-            keepalives: 0,
-        }
-    }
-}
-
-impl TxPath {
-    /// 编码 + 加密 + 发一个语音包。
-    fn voice(
-        &mut self,
-        client: &mut Client,
-        source: &mut Source,
-        frame: &audio_core::Frame,
-        udp: &UdpSocket,
-    ) {
-        let len = source.encode(frame, &mut self.opus);
-        if len == 0 {
-            return;
-        }
-        match client.encode_voice(&self.opus[..len], &mut self.packet) {
-            Ok(n) => {
-                let sent = self.frames_out;
-                transmit(
-                    udp,
-                    &self.packet[..n],
-                    &mut self.frames_out,
-                    &mut self.bytes_out,
-                    &mut self.send_errors,
-                );
-                // 只有真的发出去了才算「上行在发」；发失败要能从界面上看出来。
-                if self.frames_out > sent {
-                    self.since_emit = true;
-                }
-            }
-            Err(e) => {
-                self.send_errors += 1;
-                eprintln!("加密语音失败：{e}");
-            }
-        }
-    }
-
-    /// 发一个静音标记（门关着时的保活）。
-    ///
-    /// 它**占用一个语音序号**——正是要占：接收端按序号空洞数丢包，不占的话这段静默
-    /// 会变成几百个「丢包」。占了之后，接收端就能用 [`audio_core::receive::ReceivePath::note_keepalive`]
-    /// 把空洞推过去而不记账（对方的丢包率实测为 0）。
-    ///
-    /// 顺带两件事：UDP 的 NAT 映射不会在静默期过期；漂移前馈看到的是「20 个包过去了」，
-    /// 于是门控一开一关不会把发包节奏的估计搅乱。
-    fn silence(&mut self, client: &mut Client, udp: &UdpSocket) {
-        if let Ok(n) = client.encode_silence(&mut self.packet) {
-            transmit(
-                udp,
-                &self.packet[..n],
-                &mut self.frames_out,
-                &mut self.bytes_out,
-                &mut self.send_errors,
-            );
         }
     }
 }
@@ -433,7 +378,9 @@ pub struct App<'a> {
     client: Client,
     source: Option<Source>,
     playout: Option<Playout>,
-    events: Receiver<audio_io::StreamEvent>,
+    input_events: Receiver<audio_io::StreamEvent>,
+    output_events: Receiver<audio_io::StreamEvent>,
+    audio: AudioView,
     /// 外壳的观察点。命令行模式下是 `None`，行为与没有它时完全一致。
     host: Option<&'a dyn Host>,
     local: Arc<LocalSettings>,
@@ -463,6 +410,8 @@ pub struct App<'a> {
     /// 上行处理链的算法延迟（毫秒）。
     chain_ms: f32,
     channel_join: ChannelJoin,
+    channel_edits: PendingChannelEdits,
+    list_pages: ListPages,
     /// 外壳要求断开。
     quit: bool,
     peers: BTreeMap<u32, Peer>,
@@ -473,7 +422,7 @@ pub struct App<'a> {
     frames_in: u64,
     bytes_in: u64,
     recv_errors: u64,
-    /// 发出去的打点包数（它们各占用一个语音序号，接收端会算成丢包）。
+    /// 发出去的语音面打点包数。
     probes_sent: u64,
     dtx_quiet: u32,
     dtx_silent: bool,
@@ -508,7 +457,25 @@ pub async fn run(cfg: Config) -> Result<Summary, String> {
 /// 两种模式共用同一条实现（[`run_inner`]），所以「命令行能跑通」和「界面能跑通」
 /// 不会变成两套行为。外壳那边拿到的是 [`StateView`] / [`MetersView`] / [`NetView`]。
 pub async fn run_with(cfg: Config, host: Option<Box<dyn Host>>) -> Result<Summary, String> {
-    let outcome = run_inner(cfg, host.as_deref()).await;
+    run_with_cancellation(cfg, host, Cancellation::default()).await
+}
+
+/// 跑一次会话。取消信号也能中断 DNS、握手、认证与控制面等待。
+pub async fn run_with_cancellation(
+    cfg: Config,
+    host: Option<Box<dyn Host>>,
+    cancellation: Cancellation,
+) -> Result<Summary, String> {
+    let outcome = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Ok(Summary::default()),
+        outcome = run_inner(cfg, host.as_deref(), &cancellation) => outcome,
+    };
+    let outcome = if cancellation.is_cancelled() {
+        Ok(Summary::default())
+    } else {
+        outcome
+    };
     // 失败也要让外壳知道「为什么」——否则界面上只会看到一个不动的「连接中」。
     match &outcome {
         Ok(_) => announce(host.as_deref(), Phase::Disconnected, None, None),
@@ -518,7 +485,15 @@ pub async fn run_with(cfg: Config, host: Option<Box<dyn Host>>) -> Result<Summar
 }
 
 /// 真正的会话流程。
-async fn run_inner(cfg: Config, host: Option<&dyn Host>) -> Result<Summary, String> {
+async fn run_inner(
+    mut cfg: Config,
+    host: Option<&dyn Host>,
+    cancellation: &Cancellation,
+) -> Result<Summary, String> {
+    cfg.server = crate::config::normalize_server_address(&cfg.server)?;
+    if !cfg.is_anonymous() && cfg.user.trim().is_empty() {
+        return Err("用户名不能为空".to_owned());
+    }
     // 必须最先做：Windows 默认定时器粒度 15.6 ms，会把 10 ms 的收发节奏拉成 64 Hz（见 timer 模块）。
     let timer = crate::timer::TimerResolution::raise();
     if !cfg.quiet {
@@ -532,15 +507,51 @@ async fn run_inner(cfg: Config, host: Option<&dyn Host>) -> Result<Summary, Stri
         );
     }
 
-    let (events_tx, events_rx) = channel();
+    let (input_tx, input_events) = channel();
+    let (output_tx, output_events) = channel();
 
     announce(host, Phase::Authenticating, None, None);
+
+    let local = Arc::new(std::sync::Mutex::new(crate::local::open(
+        cfg.db.as_deref(),
+    )?));
+    let device_id = cancellation.while_active(|| {
+        let guard = local.lock().expect("锁没中毒");
+        if cfg.reset_trust {
+            guard
+                .forget(&cfg.server)
+                .map_err(|e| format!("忘记信任和免密凭据失败：{e}"))?;
+        }
+        crate::local::resolve_device_id(&guard, cfg.device_id)
+    })?;
+    let anonymous = cfg.is_anonymous();
+    let token = if !anonymous && cfg.password.is_empty() {
+        local
+            .lock()
+            .expect("锁没中毒")
+            .server_token(&cfg.server, &cfg.user)
+            .map_err(|error| format!("读取免密凭据失败：{error}"))?
+    } else {
+        None
+    };
+    if !anonymous && token.is_none() && cfg.password.is_empty() {
+        if !cfg.prompt_password {
+            return Err("此服务器没有这个账号的免密凭据，请输入密码".to_owned());
+        }
+        cfg.password = prompt_password(&cfg.user)?;
+        if cfg.password.is_empty() {
+            return Err("请输入密码".to_owned());
+        }
+    }
+    if cancellation.is_cancelled() {
+        return Ok(Summary::default());
+    }
 
     // ---- 1. 先把音频起来：起不来就别连了 ----
     let playout = if cfg.no_speaker {
         None
     } else {
-        Some(Playout::start(cfg.speaker.as_deref(), events_tx.clone())?)
+        Some(Playout::start(cfg.speaker.as_deref(), output_tx)?)
     };
     // --tone 优先于麦克风：它就是为了「没有声卡也能验证链路」而存在的。
     let source = if let Some(hz) = cfg.tone {
@@ -554,7 +565,7 @@ async fn run_inner(cfg: Config, host: Option<&dyn Host>) -> Result<Summary, Stri
         Some(Source::Capture(Box::new(Capture::start(
             cfg.mic.as_deref(),
             &cfg.chain,
-            events_tx.clone(),
+            input_tx,
         )?)))
     };
     if !cfg.quiet {
@@ -587,25 +598,6 @@ async fn run_inner(cfg: Config, host: Option<&dyn Host>) -> Result<Summary, Stri
     }
 
     // ---- 2. 控制面 + TLS ----
-    let local = crate::local::open(cfg.db.as_deref())?;
-    let local = std::sync::Arc::new(std::sync::Mutex::new(local));
-    let device_id = {
-        let guard = local.lock().expect("锁没中毒");
-        crate::local::resolve_device_id(&guard, cfg.device_id)?
-    };
-    if cfg.reset_trust {
-        let guard = local.lock().expect("锁没中毒");
-        guard
-            .forget(&cfg.server)
-            .map_err(|e| format!("忘记信任记录失败：{e}"))?;
-        guard
-            .forget_server_token(&cfg.server)
-            .map_err(|e| format!("忘记免密 token 失败：{e}"))?;
-        if !cfg.quiet {
-            println!("已忘掉 {} 的证书指纹与免密 token", cfg.server);
-        }
-    }
-
     let trust = if cfg.insecure {
         Trust::Insecure
     } else if let Some(ca) = &cfg.ca {
@@ -618,7 +610,7 @@ async fn run_inner(cfg: Config, host: Option<&dyn Host>) -> Result<Summary, Stri
     };
     // control_peer 是握手实际用到的地址，语音面地址为空时要复用它（见下面第 3 步）。
     let (mut control, control_peer) =
-        control::connect(&cfg.server, &trust, cfg.server_name()).await?;
+        control::connect_cancellable(&cfg.server, &trust, cfg.server_name(), cancellation).await?;
     if cfg.insecure {
         eprintln!("警告：--insecure 已关闭证书校验。只在本机/内网联调用，中间人可以冒充服务器。");
     }
@@ -626,82 +618,63 @@ async fn run_inner(cfg: Config, host: Option<&dyn Host>) -> Result<Summary, Stri
     let mut client = Client::new();
     let mut cbuf = vec![0u8; CONTROL_BUF];
 
-    write_actions(&mut control, vec![client.hello()]).await?;
-    pump_until(
-        &mut control,
-        &mut client,
-        &mut cbuf,
-        "ServerHello",
-        host,
-        |c| c.state() == ClientState::AwaitAuth,
-    )
+    handshake_step("服务器问候", async {
+        write_actions(&mut control, vec![client.hello()]).await?;
+        pump_until(
+            &mut control,
+            &mut client,
+            &mut cbuf,
+            "ServerHello",
+            host,
+            |c| c.state() == ClientState::AwaitAuth,
+        )
+        .await
+    })
     .await?;
 
     // 语音密钥：TLS 导出器 → HKDF。上下文是 session_id || voice_token，服务器算的是同一个。
     let exporter = control::exporter(&control, client.session_id(), client.voice_token())?;
     client.set_exporter(&exporter, client.key_epoch());
 
-    // ---- 认证：匿名只要设备号，账号要密码 ----
-    let anonymous = cfg.is_anonymous();
+    // ---- 认证：匿名只要设备号，账号优先使用明确给出的密码 ----
+    let password_login = !anonymous && token.is_none();
     let request = if anonymous {
-        if !cfg.quiet {
-            println!(
-                "以设备号匿名登录（{}）",
-                store::client::format_device_id(&device_id)
-            );
-        }
         client.auth_device_token("", device_id.to_vec())
+    } else if let Some(token) = token {
+        client.auth_device_token(&cfg.user, token)
     } else {
-        // 先看看上次密码登录有没有留下免密 token：有就先试它，省一次输密码。
-        let stored = {
-            let guard = local.lock().expect("锁没中毒");
-            guard.server_token(&cfg.server).ok().flatten()
-        };
-        let password = if cfg.password.is_empty() {
-            stored
-                .as_ref()
-                .map_or_else(|| prompt_password(&cfg.user), |_| Ok(String::new()))?
-        } else {
-            cfg.password.clone()
-        };
-        if !password.is_empty() {
-            client.auth_password(&cfg.user, &password)
-        } else if let Some(token) = stored {
-            client.auth_device_token(&cfg.user, token)
-        } else {
-            client.auth_password(&cfg.user, &password)
-        }
+        client.auth_password(&cfg.user, &cfg.password)
     };
-    write_actions(&mut control, vec![request]).await?;
-    pump_until(
-        &mut control,
-        &mut client,
-        &mut cbuf,
-        "AuthResult",
-        host,
-        |c| matches!(c.state(), ClientState::Ready | ClientState::Closed),
-    )
+    handshake_step("应用认证", async {
+        write_actions(&mut control, vec![request]).await?;
+        pump_until(
+            &mut control,
+            &mut client,
+            &mut cbuf,
+            "AuthResult",
+            host,
+            |c| matches!(c.state(), ClientState::Ready | ClientState::Closed),
+        )
+        .await?;
+        if client.state() != ClientState::Ready {
+            return Err("认证没通过".to_owned());
+        }
+        Ok(())
+    })
     .await?;
-    if client.state() != ClientState::Ready {
-        return Err("认证没通过".to_owned());
-    }
-    // 频道列表是**另**一条消息（ChannelSync），可能在下一批字节里才到。
-    // 等它而不是假设它已经来了 —— 这两条在同一个 TCP 段里纯属运气。
-    pump_until(
-        &mut control,
-        &mut client,
-        &mut cbuf,
+    // 频道列表是独立的控制消息。
+    handshake_step(
         "频道列表",
-        host,
-        |c| !c.roster().channels().is_empty(),
+        pump_until(
+            &mut control,
+            &mut client,
+            &mut cbuf,
+            "频道列表",
+            host,
+            Client::has_channel_snapshot,
+        ),
     )
     .await?;
-    announce(host, Phase::Connected, None, Some(&client));
-    // 服务器在密码登录成功时会下发一个设备 token，存下来下次免密。
-    if let Some(token) = client.take_device_token() {
-        let guard = local.lock().expect("锁没中毒");
-        let _ = guard.set_server_token(&cfg.server, &token);
-    }
     if !cfg.quiet {
         let who = client
             .roster()
@@ -724,40 +697,59 @@ async fn run_inner(cfg: Config, host: Option<&dyn Host>) -> Result<Summary, Stri
         if host.is_empty() {
             SocketAddr::new(control_peer.ip(), port)
         } else {
-            resolve(host, port).await?
+            tokio::time::timeout(control::DNS_TIMEOUT, resolve(host, port))
+                .await
+                .map_err(|_| "解析语音地址超时".to_owned())??
         }
     };
-    let udp = crate::voice::bind(&cfg.bind, voice_addr).await?;
-    send_bind(&udp, &client).await?;
-    wait_bind_ack(&udp, &mut client, &mut control, &mut cbuf, host).await?;
+    let udp = handshake_step("语音绑定", async {
+        // 默认的 IPv4 任意地址对应 IPv6 的任意地址。
+        let bind = if voice_addr.is_ipv6() && cfg.bind == "0.0.0.0:0" {
+            "[::]:0"
+        } else {
+            &cfg.bind
+        };
+        let udp = crate::voice::bind(bind, voice_addr).await?;
+        send_bind(&udp, &client).await?;
+        wait_bind_ack(&udp, &mut client, &mut control, &mut cbuf, host).await?;
+        Ok(udp)
+    })
+    .await?;
     if !cfg.quiet {
         println!("语音面已绑定：{voice_addr}");
     }
 
     // ---- 4. 进频道 ----
-    let local = host.and_then(Host::local_settings).unwrap_or_default();
+    let local_settings = host.and_then(Host::local_settings).unwrap_or_default();
     if let Some(playout) = &playout {
-        playout.mix().set_deafened(local.deafened);
+        playout.mix().set_deafened(local_settings.deafened);
     }
-    if local.muted || local.deafened {
-        write_actions(
-            &mut control,
-            vec![client.set_self_state(local.muted, local.deafened)],
-        )
-        .await?;
-    }
-    let channel_id = pick_channel(&client, &cfg.channel)?;
-    write_actions(&mut control, vec![client.join_channel(channel_id)]).await?;
-    pump_until(
-        &mut control,
-        &mut client,
-        &mut cbuf,
-        "频道快照",
-        host,
-        |c| c.channel_epoch() != 0,
-    )
+    handshake_step("进入频道", async {
+        if local_settings.muted || local_settings.deafened {
+            write_actions(
+                &mut control,
+                vec![client.set_self_state(local_settings.muted, local_settings.deafened)],
+            )
+            .await?;
+        }
+        crate::connection::join_initial(&mut control, &mut client, &mut cbuf, &cfg.channel, host)
+            .await
+    })
     .await?;
-    if !cfg.quiet {
+    if password_login && let Some(token) = client.take_device_token() {
+        cancellation.while_active(|| {
+            let guard = local.lock().expect("锁没中毒");
+            if let Err(error) = guard.set_server_token(&cfg.server, &cfg.user, &token)
+                && let Some(host) = host
+            {
+                host.notice(&format!("保存免密凭据失败：{error}"));
+            }
+            Ok(())
+        })?;
+    }
+    let local = local_settings;
+    let channel_id = client.roster().my_channel();
+    if !cfg.quiet && channel_id != 0 {
         let name = client
             .roster()
             .channels()
@@ -770,9 +762,16 @@ async fn run_inner(cfg: Config, host: Option<&dyn Host>) -> Result<Summary, Stri
     }
 
     // ---- 5. 事件循环 ----
-    let chain_ms = match &source {
-        Some(Source::Capture(capture)) => capture.chain_latency_ms(),
-        _ => 0.0,
+    let capture = match &source {
+        Some(Source::Capture(capture)) => Some(capture.as_ref()),
+        _ => None,
+    };
+    let chain_ms = capture.map_or(0.0, Capture::chain_latency_ms);
+    let audio = AudioView {
+        input: capture.map(Capture::stream_view),
+        output: playout.as_ref().map(Playout::stream_view),
+        chain: capture.map(|capture| capture.chain_spec().to_owned()),
+        ..AudioView::default()
     };
     let gate = TxGate::new(GateConfig {
         mode: cfg.voice,
@@ -787,13 +786,15 @@ async fn run_inner(cfg: Config, host: Option<&dyn Host>) -> Result<Summary, Stri
         client,
         source,
         playout,
-        events: events_rx,
+        input_events,
+        output_events,
+        audio,
         host,
         local,
         ptt: PttState::default(),
         applied_ptt: PttState::default(),
         ptt_warmup: 0,
-        phase: Phase::InChannel,
+        phase: occupied_phase(channel_id),
         dirty: true,
         last_state: None,
         last_net_emit: Instant::now(),
@@ -805,6 +806,8 @@ async fn run_inner(cfg: Config, host: Option<&dyn Host>) -> Result<Summary, Stri
         gate_quiet: 0,
         chain_ms,
         channel_join: ChannelJoin::default(),
+        channel_edits: PendingChannelEdits::default(),
+        list_pages: ListPages::default(),
         quit: false,
         peers: BTreeMap::new(),
         pending_track_removals: [false; PEER_SLOTS],
@@ -921,6 +924,9 @@ impl<'a> App<'a> {
             self.max_late_ms = self.max_late_ms.max(gap_ms);
         }
         self.on_stream_events();
+        if let Some(playout) = &self.playout {
+            playout.mix().reclaim_retired();
+        }
         self.retry_track_removals();
         // 指令先执行：静音要在这一 tick 的发包上就生效，不能等到下一个 10 ms。
         self.drain_commands(writer).await?;
@@ -930,10 +936,14 @@ impl<'a> App<'a> {
         if let Some(settings) = self.host.and_then(Host::local_settings) {
             self.apply_local(settings, writer).await?;
         }
+        if let Some(message) = self.list_pages.take_due(Instant::now()) {
+            write_actions(writer, vec![ClientAction::Send(message)]).await?;
+            self.list_pages.mark_sent(Instant::now());
+        }
         self.sample_ptt();
         self.send_voice(udp);
         for peer in self.peers.values_mut() {
-            peer.path.tick();
+            peer.rx.path.tick();
             if let Some(drain) = peer.drain.as_mut() {
                 let mut frame: audio_core::Frame = [0.0; audio_core::FRAME_SAMPLES];
                 let _ = drain.pull_frame(&mut frame);
@@ -941,6 +951,7 @@ impl<'a> App<'a> {
         }
 
         if let Some(interval) = self.cfg.probe_interval
+            && self.client.roster().my_channel() != 0
             && self.last_probe.elapsed() >= interval
         {
             self.last_probe = Instant::now();
@@ -977,158 +988,6 @@ impl<'a> App<'a> {
         Ok(())
     }
 
-    fn sample_ptt(&mut self) {
-        let state = self.host.and_then(Host::ptt_state).unwrap_or(self.ptt);
-        if state == self.applied_ptt {
-            return;
-        }
-        self.applied_ptt = state;
-        let held = state.held && self.gate.config().mode == audio_core::VoiceMode::Ptt;
-        self.gate.set_ptt(held);
-        if held {
-            if let Some(Source::Capture(source)) = self.source.as_mut() {
-                source.discard_queued();
-                // 按照处理链报告的延迟，等新一轮输入到达输出端。
-                self.ptt_warmup = (self.chain_ms / FRAME_MS as f32).ceil() as u32;
-            }
-        } else {
-            self.ptt_warmup = 0;
-        }
-    }
-
-    /// 上行：取至多两帧 → 门控 → 处理链（已在 `pull` 里跑过）→ Opus → 语音面。
-    ///
-    /// 门控在这里，是因为只有这里同时知道三件事：这一帧的电平、处理链给的 VAD 概率、
-    /// 用户选的是哪种说话方式。往前一步（`Capture`）不知道用户的设置，往后一步
-    /// （编码）已经没有「发不发」这个选择了。
-    fn send_voice(&mut self, udp: &UdpSocket) {
-        // 分字段借：`source` 要可变借，其余字段各自借，这样不必复制一份计数器出来。
-        let Self {
-            source,
-            client,
-            tx,
-            gate,
-            preroll,
-            preroll_limit,
-            gate_quiet,
-            self_level,
-            local,
-            ptt_warmup,
-            applied_ptt,
-            host,
-            cfg,
-            dtx_quiet,
-            dtx_silent,
-            ..
-        } = self;
-        let Some(source) = source.as_mut() else {
-            return;
-        };
-        let max_frames = match source {
-            // 采集环里可能积了不止一帧（设备时钟比定时器快一点），允许一次取两帧追上。
-            Source::Capture(_) => MAX_FRAMES_PER_TICK,
-            // 合成音源由 tick 驱动：一个 tick 一帧，取多了就是凭空把包率翻倍。
-            Source::Tone { .. } => 1,
-        };
-        let ptt = gate.config().mode == audio_core::VoiceMode::Ptt;
-        for _ in 0..max_frames {
-            let allow_input = !ptt || (applied_ptt.held && !local.muted);
-            let Some((frame, vad, peak)) = source.pull(allow_input) else {
-                break;
-            };
-            // 电平在**门控之前**取：界面上「麦克风有信号但没在发」正是门控该有的样子。
-            *self_level = self_level.max(peak);
-            if local.muted {
-                // 静音时清空预缓冲：解静音之后不该听到静音之前的 30 ms。
-                preroll.clear();
-                *gate_quiet = 0;
-                continue;
-            }
-
-            let warming = ptt && *ptt_warmup > 0;
-            *ptt_warmup = ptt_warmup.saturating_sub(1);
-            let step = gate.step(audio_core::gate::peak_to_db(peak), vad);
-            if !step.send {
-                tx.gated += 1;
-                *gate_quiet += 1;
-                // 门关着：把这一帧攒进预缓冲（开门时补发），并定期发一个保活标记。
-                if !ptt && *preroll_limit > 0 {
-                    if preroll.len() == *preroll_limit {
-                        preroll.pop_front();
-                    }
-                    preroll.push_back(frame);
-                }
-                if *gate_quiet >= KEEPALIVE_FRAMES {
-                    *gate_quiet = 0;
-                    tx.silence(client, udp);
-                    tx.keepalives += 1;
-                }
-                continue;
-            }
-            *gate_quiet = 0;
-            if warming {
-                continue;
-            }
-            if !ptt && step.opened && !preroll.is_empty() {
-                // 补发：先发攒下的（它们比当前帧早），再发当前帧。顺序必须是这样，
-                // 否则对方的抖动缓冲看到的是倒序的序号，会当成重放丢掉。
-                tx.preroll_flushes += 1;
-                while let Some(held) = preroll.pop_front() {
-                    tx.voice(client, source, &held, udp);
-                }
-            }
-            // 门开着的时候不攒（上面只在门关着时 push），所以这里不需要再清。
-
-            // DTX：安静够久就停发，只在边界发一个静音标记。默认关闭 ——
-            // 一直发也有好处（NAT 保活、抖动统计连续），要不要省流量由用户决定。
-            // 语音激活模式下这段基本走不到（门早就关了），留着是为了 `--voice open --dtx`。
-            if cfg.dtx {
-                if peak < SILENCE_PEAK {
-                    *dtx_quiet += 1;
-                    if *dtx_quiet >= DTX_QUIET_FRAMES && !*dtx_silent {
-                        *dtx_silent = true;
-                        tx.silence(client, udp);
-                    }
-                    continue;
-                }
-                *dtx_quiet = 0;
-                *dtx_silent = false;
-            }
-
-            if ptt
-                && host
-                    .and_then(Host::ptt_state)
-                    .is_some_and(|latest| latest != *applied_ptt)
-            {
-                return;
-            }
-            // 合成音也走 Opus：否则测的就不是真实链路。
-            tx.voice(client, source, &frame, udp);
-        }
-    }
-
-    /// 打点：测的是**语音面**的往返，而不是控制面的。
-    fn send_probe(&mut self, udp: &UdpSocket) {
-        match self.client.encode_probe(now_us(), &mut self.tx.packet) {
-            Ok(n) => {
-                // 打点包也占一个语音序号（nonce 的唯一性靠这一个计数器），
-                // 所以接收端会把它算成 1 个空洞丢包 —— 报告里要把这笔账说清楚。
-                self.probes_sent += 1;
-                transmit(
-                    udp,
-                    &self.tx.packet[..n],
-                    &mut self.tx.frames_out,
-                    &mut self.tx.bytes_out,
-                    &mut self.tx.send_errors,
-                );
-            }
-            Err(e) => {
-                self.tx.send_errors += 1;
-                eprintln!("加密打点包失败：{e}");
-            }
-        }
-    }
-
     /// 控制面消息：全部交给 `client-core`，然后把它的动作执行掉。
     async fn on_control(
         &mut self,
@@ -1149,8 +1008,14 @@ impl<'a> App<'a> {
             self.collect_peers(current != previous_channel);
             self.dirty = true;
         }
-        // 账号列表是**一次性**的答复，不进镜像：直接推给外壳，`write_actions` 不再管它。
+        // 账号列表是一次性答复，频道编辑回执交给等待该请求的调用。
         for action in &actions {
+            if matches!(action, ClientAction::ChannelEditConfirmed { .. }) && self.dirty {
+                self.publish_state();
+            }
+            if self.channel_edits.resolve(action) {
+                continue;
+            }
             if let ClientAction::UserList(entries) = action
                 && let Some(host) = self.host
             {
@@ -1182,17 +1047,14 @@ impl<'a> App<'a> {
             report_terminal_error(self.host, action);
         }
         let finished = self.channel_join.finish(current, &actions);
+        let actions = self.list_pages.defer_continuations(actions);
         write_actions(writer, actions).await?;
-        if finished {
-            self.phase = if current == 0 {
-                Phase::Connected
-            } else {
-                Phase::InChannel
-            };
+        if finished || (previous_channel != current && self.channel_join.pending.is_none()) {
+            self.phase = occupied_phase(current);
             self.dirty = true;
-            if let Some(channel_id) = self.channel_join.queued.take() {
-                self.request_channel_join(channel_id, writer).await?;
-            }
+        }
+        if finished && let Some(channel_id) = self.channel_join.queued.take() {
+            self.request_channel_join(channel_id, writer).await?;
         }
         Ok(())
     }
@@ -1236,10 +1098,9 @@ impl<'a> App<'a> {
                 self.route(sender_id, packet);
             }
             Ok(Incoming::Silence { sender_id, seq }) => {
-                // 保活标记：把序号推过去但不计丢包。没有这一步，语音激活下对方的每一段
-                // 静默都会被数成几十个丢包（见 `ReceivePath::note_keepalive`）。
+                // 旧发送端的保活包占用序号，用它补齐统计窗口。
                 if let Some(peer) = self.peers.get_mut(&sender_id) {
-                    peer.path.note_keepalive(seq as u16);
+                    peer.rx.path.note_keepalive(seq as u16);
                 }
                 self.last_voice.remove(&sender_id);
             }
@@ -1281,13 +1142,13 @@ impl<'a> App<'a> {
             }) else {
                 return;
             };
-            let Ok((tx, mut path, pcm)) = ReceivePath::new(sender_id, PACKET_RING, PCM_FRAMES)
-            else {
+            let Ok((mut rx, pcm)) = ReceiveTrack::new(sender_id, PACKET_RING, PCM_FRAMES) else {
                 return;
             };
-            path.set_delay_limits(self.cfg.jitter_min_ms, self.cfg.jitter_max_ms);
+            rx.path
+                .set_delay_limits(self.cfg.jitter_min_ms, self.cfg.jitter_max_ms);
             if self.cfg.no_drift {
-                path.set_drift_config(audio_core::DriftConfig {
+                rx.path.set_drift_config(audio_core::DriftConfig {
                     enabled: false,
                     ..audio_core::DriftConfig::default()
                 });
@@ -1314,20 +1175,17 @@ impl<'a> App<'a> {
                 sender_id,
                 Peer {
                     slot: slot as u8,
-                    tx,
-                    path,
+                    rx,
                     drain,
                     meter,
                     track,
-                    packets: 0,
+
                     membership,
                 },
             );
         }
         if let Some(peer) = self.peers.get_mut(&sender_id) {
-            if peer.tx.send(packet) {
-                peer.packets += 1;
-            }
+            peer.rx.send(packet);
             self.last_voice.insert(sender_id, now_ms());
         }
     }
@@ -1369,22 +1227,14 @@ impl<'a> App<'a> {
         }
     }
 
-    /// 音频流事件：xrun 只计数，Fatal 大声报出来（v1 不自动重建流，见文档「已知缺口」）。
     fn on_stream_events(&mut self) {
-        while let Ok(event) = self.events.try_recv() {
-            match event {
-                audio_io::StreamEvent::Warning { kind, message } => {
-                    eprintln!("音频流警告（{kind}）：{message}");
-                }
-                audio_io::StreamEvent::Fatal { kind, message } => {
-                    eprintln!(
-                        "音频流失效（{kind}）：{message}\n\
-                         这一路已经不能用了；v1 不会自动重建，请检查设备后重开客户端。"
-                    );
-                }
-            }
-        }
+        let input_changed =
+            apply_stream_events("麦克风", &self.input_events, &mut self.audio.input_fault);
+        let output_changed =
+            apply_stream_events("扬声器", &self.output_events, &mut self.audio.output_fault);
+        self.dirty |= input_changed || output_changed;
     }
+
     /// 把外壳发来的指令执行掉。每个 tick 一次，所以指令延迟上限就是一个 tick（10 ms）。
     async fn drain_commands(
         &mut self,
@@ -1449,46 +1299,19 @@ impl<'a> App<'a> {
                     write_actions(writer, vec![action]).await?;
                 }
                 Command::ListUsers => {
+                    self.list_pages.pending = None;
                     let action = self.client.list_users();
                     write_actions(writer, vec![action]).await?;
+                    self.list_pages.mark_sent(Instant::now());
                 }
                 Command::SetUserPerms { user_id, perms } => {
                     let action = self.client.set_user_perms(user_id, perms);
                     write_actions(writer, vec![action]).await?;
                 }
-                Command::CreateChannel {
-                    parent_id,
-                    name,
-                    flags,
-                    max_users,
-                } => {
-                    let action = self
-                        .client
-                        .create_channel(parent_id, &name, flags, max_users);
-                    write_actions(writer, vec![action]).await?;
-                }
-                Command::UpdateChannel {
-                    channel_id,
-                    name,
-                    max_users,
-                    flags,
-                } => {
-                    let action =
-                        self.client
-                            .update_channel(channel_id, name.as_deref(), max_users, flags);
-                    write_actions(writer, vec![action]).await?;
-                }
-                Command::MoveChannel {
-                    channel_id,
-                    parent_id,
-                    position,
-                } => {
-                    let action = self.client.move_channel(channel_id, parent_id, position);
-                    write_actions(writer, vec![action]).await?;
-                }
-                Command::DeleteChannel { channel_id } => {
-                    let action = self.client.delete_channel(channel_id);
-                    write_actions(writer, vec![action]).await?;
+                Command::ChannelEdit { edit, reply } => {
+                    if let Some(action) = self.channel_edits.submit(&mut self.client, edit, reply) {
+                        write_actions(writer, vec![action]).await?;
+                    }
                 }
                 Command::Disconnect => {
                     self.quit = true;
@@ -1610,6 +1433,19 @@ impl<'a> App<'a> {
         self.last_state = Some(state);
     }
 
+    /// 当前接收轨的入站包和 PCM 环满丢弃数，分别以包和样本计。
+    fn receive_drops(&self) -> (u64, u64) {
+        self.peers
+            .values()
+            .fold((0, 0), |(packets, samples), peer| {
+                let stats = peer.rx.path.stats();
+                (
+                    packets + stats.packets_dropped_full,
+                    samples + stats.samples_dropped_full,
+                )
+            })
+    }
+
     /// 5 s 一次的网络数字。
     fn publish_net(&self) {
         let Some(host) = self.host else {
@@ -1619,9 +1455,9 @@ impl<'a> App<'a> {
         let mut jitter_target_ms = 0;
         let mut loss = 0;
         for peer in self.peers.values() {
-            jitter_ms = jitter_ms.max(peer.path.buffered_ms());
-            jitter_target_ms = jitter_target_ms.max(peer.path.target_delay_ms());
-            loss += peer.path.stats().packets_lost;
+            jitter_ms = jitter_ms.max(peer.rx.path.buffered_ms());
+            jitter_target_ms = jitter_target_ms.max(peer.rx.path.target_delay_ms());
+            loss += peer.rx.path.stats().packets_lost;
         }
         let underruns = self.playout.as_ref().map_or(0, |playout| {
             playout
@@ -1631,11 +1467,14 @@ impl<'a> App<'a> {
         });
         let seconds = self.started.elapsed().as_secs_f64().max(0.001);
         let to_ms = |us: Option<u32>| us.map_or(0.0, |us| us as f32 / 1000.0);
+        let (ring_drops, pcm_dropped_samples) = self.receive_drops();
         host.net(&NetView {
             jitter_ms,
             jitter_target_ms,
             jitter_max_ms: self.cfg.jitter_max_ms,
             loss,
+            ring_drops,
+            pcm_dropped_samples,
             rtt_p50_ms: to_ms(percentile(&self.rtt_us, 0.5)),
             rtt_p95_ms: to_ms(percentile(&self.rtt_us, 0.95)),
             underruns,
@@ -1657,6 +1496,8 @@ impl<'a> App<'a> {
             perms: roster.self_perms(),
             muted: self.local.muted,
             deafened: self.local.deafened,
+            audio: self.audio.clone(),
+            default_channel_users: self.client.max_channel_users(),
             channels: channel_views(&self.client),
             members: member_views(&self.client, &self.local, &self.last_voice, now_ms()),
         }
@@ -1676,13 +1517,13 @@ impl<'a> App<'a> {
         let settled = self.started.elapsed() >= DRIFT_DISPLAY_AFTER;
         let mut pacing_ppm = 0.0_f32;
         for peer in self.peers.values() {
-            let stats = peer.path.stats();
+            let stats = peer.rx.path.stats();
             lost += stats.packets_lost;
-            jitter = jitter.max(peer.path.buffered_ms());
-            target = target.max(peer.path.target_delay_ms());
-            let drift = peer.path.drift_stats();
+            jitter = jitter.max(peer.rx.path.buffered_ms());
+            target = target.max(peer.rx.path.target_delay_ms());
+            let drift = peer.rx.path.drift_stats();
             slip += drift.excised_samples + drift.inserted_samples;
-            if let Some(estimate) = peer.path.drift_estimate()
+            if let Some(estimate) = peer.rx.path.drift_estimate()
                 && settled
             {
                 let ppm = estimate * 1e6;
@@ -1757,14 +1598,14 @@ impl<'a> App<'a> {
             .peers
             .values()
             .map(|peer| {
-                let stats = peer.path.stats();
+                let stats = peer.rx.path.stats();
                 PeerSummary {
                     slot: peer.slot,
                     packets_in: stats.packets_in,
                     frames_decoded: stats.frames_decoded,
                     packets_lost: stats.packets_lost,
-                    buffered_ms: peer.path.buffered_ms(),
-                    target_delay_ms: peer.path.target_delay_ms(),
+                    buffered_ms: peer.rx.path.buffered_ms(),
+                    target_delay_ms: peer.rx.path.target_delay_ms(),
                 }
             })
             .collect();
@@ -1847,14 +1688,14 @@ impl<'a> App<'a> {
             self.late_ticks,
             self.max_late_ms
         );
+        let (ring_drops, pcm_dropped_samples) = self.receive_drops();
         println!(
-            "序列号空洞丢包 {} 个（其中最多 {} 个是打点包占用的序号，不是真丢）；\
-             解不开/重放 {} 个；发送失败 {} 次",
+            "网络缺包估计 {} 个，入站包环丢弃 {ring_drops} 包，PCM 环丢弃 {pcm_dropped_samples} 样本。\
+             解不开或重放 {} 个，发送失败 {} 次",
             self.peers
                 .values()
-                .map(|peer| peer.path.stats().packets_lost)
+                .map(|peer| peer.rx.path.stats().packets_lost)
                 .sum::<u64>(),
-            self.probes_sent,
             self.recv_errors,
             self.tx.send_errors,
         );
@@ -1868,7 +1709,7 @@ impl<'a> App<'a> {
             }
         }
         for peer in self.peers.values() {
-            let stats = peer.path.stats();
+            let stats = peer.rx.path.stats();
             println!(
                 "  speaker {}：收 {} 包，解 {} 帧，丢 {} 包，拒 {} 包，缓冲 {} ms（目标 {} ms）",
                 peer.slot,
@@ -1876,8 +1717,8 @@ impl<'a> App<'a> {
                 stats.frames_decoded,
                 stats.packets_lost,
                 stats.packets_rejected,
-                peer.path.buffered_ms(),
-                peer.path.target_delay_ms(),
+                peer.rx.path.buffered_ms(),
+                peer.rx.path.target_delay_ms(),
             );
         }
         if let Some(Source::Capture(capture)) = &self.source {
@@ -1941,6 +1782,9 @@ fn announce(host: Option<&dyn Host>, phase: Phase, error: Option<String>, client
         perms: client.map_or(0, |client| client.roster().self_perms()),
         muted: false,
         deafened: false,
+        audio: AudioView::default(),
+        default_channel_users: client
+            .map_or(protocol::DEFAULT_CHANNEL_USERS, Client::max_channel_users),
         channels: client.map_or_else(Vec::new, channel_views),
         members: client.map_or_else(Vec::new, |client| {
             member_views(
@@ -1951,100 +1795,6 @@ fn announce(host: Option<&dyn Host>, phase: Phase, error: Option<String>, client
             )
         }),
     });
-}
-
-/// 频道树（扁平表，前端按 `parent` 拼）。
-fn channel_views(client: &Client) -> Vec<ChannelView> {
-    let roster = client.roster();
-    let mut counts: BTreeMap<u32, u32> = BTreeMap::new();
-    for member in roster.members().values() {
-        *counts.entry(member.channel_id).or_default() += 1;
-    }
-    roster
-        .channels()
-        .values()
-        .map(|channel| ChannelView {
-            id: channel.id,
-            parent: channel.parent,
-            name: channel.name.clone(),
-            position: channel.position,
-            max_users: channel.max_users,
-            flags: channel.flags,
-            members: counts.get(&channel.id).copied().unwrap_or(0),
-        })
-        .collect()
-}
-
-/// 成员表（含本机设置与「在说话」）。
-fn member_views(
-    client: &Client,
-    settings: &LocalSettings,
-    last_voice: &BTreeMap<u32, u64>,
-    now: u64,
-) -> Vec<MemberView> {
-    let roster = client.roster();
-    let mut views: Vec<MemberView> = roster
-        .members()
-        .values()
-        .map(|member| {
-            let local = settings
-                .users
-                .get(&member.user_id)
-                .copied()
-                .unwrap_or_default();
-            let is_self = member.user_id == roster.self_user_id();
-            MemberView {
-                user_id: member.user_id,
-                name: member.name.clone(),
-                channel_id: member.channel_id,
-                self_mute: if is_self {
-                    settings.muted
-                } else {
-                    member.self_mute
-                },
-                self_deaf: if is_self {
-                    settings.deafened
-                } else {
-                    member.self_deaf
-                },
-                mute: local.mute,
-                solo: local.solo,
-                server_mute: member.server_mute,
-                volume: local.volume,
-                speaking: last_voice
-                    .get(&member.sender_id)
-                    .is_some_and(|at| now.saturating_sub(*at) <= SPEAKING_WINDOW_MS),
-            }
-        })
-        .collect();
-    views.sort_unstable_by_key(|member| member.user_id);
-    views
-}
-
-/// 发一个语音面包，并记账。
-///
-/// 做成自由函数（而不是 `&mut self` 的方法）是为了让调用点能**分开借**：
-/// 上行路径里 `self.capture` 已经被借走了，再借整个 `self` 编译器不让，
-/// 但借几个互不相干的计数字段是可以的。
-fn transmit(
-    udp: &UdpSocket,
-    bytes: &[u8],
-    frames_out: &mut u64,
-    bytes_out: &mut u64,
-    send_errors: &mut u64,
-) {
-    match udp.try_send(bytes) {
-        Ok(_) => {
-            *frames_out += 1;
-            *bytes_out += bytes.len() as u64;
-        }
-        Err(e) => {
-            *send_errors += 1;
-            if *send_errors <= 3 {
-                eprintln!("发语音包失败：{e}");
-            }
-        }
-    }
 }
 
 /// 分位数（线性插值）。样本为空时返回 `None`。
@@ -2077,7 +1827,10 @@ fn prompt_password(user: &str) -> Result<String, String> {
 /// 把动作变成字节写进控制面。
 ///
 /// 泛型是因为握手阶段写的是整条 `TlsStream`，事件循环里写的是它的 `WriteHalf`。
-async fn write_actions<W>(writer: &mut W, actions: Vec<ClientAction>) -> Result<(), String>
+pub(super) async fn write_actions<W>(
+    writer: &mut W,
+    actions: Vec<ClientAction>,
+) -> Result<(), String>
 where
     W: AsyncWriteExt + Unpin,
 {
@@ -2105,7 +1858,9 @@ where
             }
             ClientAction::Closed => return Err("服务器关闭了会话".to_owned()),
             // 成员/频道变化：`Client` 自己已经更新过镜像，这里没有副作用要做。
-            ClientAction::RosterChanged | ClientAction::JoinConfirmed { .. } => {}
+            ClientAction::RosterChanged
+            | ClientAction::JoinConfirmed { .. }
+            | ClientAction::ChannelEditConfirmed { .. } => {}
             // 账号列表：`on_control` 已经推给外壳了，这一层只管 TLS。
             ClientAction::UserList(_) => {}
             // 绑定由 `run` 显式做（它要发 UDP，而这里只碰 TLS）。
@@ -2115,45 +1870,16 @@ where
     Ok(())
 }
 
-/// 握手超时的报错：把现场一起说出来，省得下一次还要加打印。
-fn timeout_error(what: &str, client: &Client) -> String {
-    let roster = client.roster();
-    let channels = roster
-        .channels()
-        .values()
-        .map(|channel| {
-            format!(
-                "{}（id {}，epoch {}）",
-                channel.name, channel.id, channel.epoch
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let members = roster
-        .members()
-        .values()
-        .map(|member| {
-            format!(
-                "{}（user {} → sender {}，频道 {}）",
-                member.name, member.user_id, member.sender_id, member.channel_id
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let head = format!(
-        "等 {what} 超时（{} 秒）：状态 {:?}，我是 user {}，我在频道 {}",
-        HANDSHAKE_TIMEOUT.as_secs(),
-        client.state(),
-        roster.self_user_id(),
-        roster.my_channel()
-    );
-    format!(
-        "{head}；频道表 [{channels}]；成员 {} 人 [{members}]",
-        roster.members().len()
-    )
+async fn handshake_step<T>(
+    what: &str,
+    operation: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, operation)
+        .await
+        .map_err(|_| format!("等待{what}超时（{} 秒）", HANDSHAKE_TIMEOUT.as_secs()))?
 }
 
-fn report_terminal_error(host: Option<&dyn Host>, action: &ClientAction) {
+pub(super) fn report_terminal_error(host: Option<&dyn Host>, action: &ClientAction) {
     use protocol::control::proto::ErrorCode;
     if let Some(host) = host
         && let ClientAction::ServerError {
@@ -2181,20 +1907,14 @@ async fn pump_until<F>(
 where
     F: Fn(&Client) -> bool,
 {
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     loop {
         if ready(client) {
             return Ok(());
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(timeout_error(what, client));
-        }
-        let n = match tokio::time::timeout(left, control.read(buf)).await {
-            Err(_) => return Err(timeout_error(what, client)),
-            Ok(Err(e)) => return Err(format!("读控制面失败：{e}")),
-            Ok(Ok(n)) => n,
-        };
+        let n = control
+            .read(buf)
+            .await
+            .map_err(|error| format!("读控制面失败：{error}"))?;
         if n == 0 {
             return Err(format!("等 {what} 时服务器关闭了连接"));
         }
@@ -2227,6 +1947,7 @@ where
                 ClientAction::Closed => return Err("服务器关闭了会话".to_owned()),
                 ClientAction::RosterChanged
                 | ClientAction::JoinConfirmed { .. }
+                | ClientAction::ChannelEditConfirmed { .. }
                 | ClientAction::BindVoice { .. }
                 | ClientAction::UserList(_) => {}
             }
@@ -2252,7 +1973,6 @@ async fn wait_bind_ack(
     control_buf: &mut [u8],
     host: Option<&dyn Host>,
 ) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let mut buf = [0u8; VOICE_BUF];
     loop {
         let n = tokio::select! {
@@ -2270,12 +1990,6 @@ async fn wait_bind_ack(
                 continue;
             }
             read = udp.recv(&mut buf) => read.map_err(|error| format!("收 BindAck 失败：{error}"))?,
-            () = tokio::time::sleep_until(deadline) => {
-                return Err(format!(
-                    "等 BindAck 超时（{} 秒）：语音面可能被防火墙挡住了",
-                    HANDSHAKE_TIMEOUT.as_secs()
-                ));
-            }
         };
         match client.receive(&mut buf[..n]) {
             Ok(Incoming::BindAck { server_time_ms, .. }) => {
@@ -2290,31 +2004,6 @@ async fn wait_bind_ack(
             }
         }
     }
-}
-
-/// 按名字或 id 挑频道。
-fn pick_channel(client: &Client, want: &str) -> Result<u32, String> {
-    let channels = client.roster().channels();
-    if channels.is_empty() {
-        return Err("服务器上一个频道都没有（在服务器端用 --channel 预建）".to_owned());
-    }
-    if want.is_empty() {
-        return Ok(channels.keys().next().copied().unwrap_or(0));
-    }
-    if let Ok(id) = want.parse::<u32>()
-        && channels.contains_key(&id)
-    {
-        return Ok(id);
-    }
-    if let Some(channel) = channels.values().find(|channel| channel.name == want) {
-        return Ok(channel.id);
-    }
-    let names = channels
-        .values()
-        .map(|channel| format!("{}（id {}）", channel.name, channel.id))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(format!("找不到频道 {want:?}；现有：{names}"))
 }
 
 /// 解析语音面地址（服务器可能给的是主机名）。
@@ -2392,15 +2081,14 @@ mod tests {
                 peer_track_settings(client.roster(), &local, sender_id),
             )
             .unwrap();
-        let (tx, path, _) = ReceivePath::new(sender_id, PACKET_RING, PCM_FRAMES).unwrap();
+        let (rx, _) = ReceiveTrack::new(sender_id, PACKET_RING, PCM_FRAMES).unwrap();
         let mut peer = Peer {
             slot: 0,
-            tx,
-            path,
+            rx,
             drain: None,
             meter: None,
             track: Some(track),
-            packets: 0,
+
             membership: PeerMembership::AwaitingRoster(0),
         };
         let mut output = [0.0; audio_core::FRAME_SAMPLES];
@@ -2475,6 +2163,37 @@ mod tests {
         assert_eq!(percentile(&samples, 0.5), Some(30));
         assert_eq!(percentile(&samples, 1.0), Some(50));
         assert_eq!(percentile(&samples, 0.0), Some(10));
+    }
+
+    #[test]
+    fn account_pages_keep_only_the_latest_continuation_and_wait_for_the_deadline() {
+        let page = |request_id, after_user_id| {
+            ClientAction::Send(ControlMessage {
+                protocol: protocol::PROTOCOL_VERSION,
+                request_id,
+                kind: Some(Kind::ListUsersPage(
+                    protocol::control::proto::ListUsersPage { after_user_id },
+                )),
+            })
+        };
+        let mut pages = ListPages::default();
+        let start = Instant::now();
+        pages.mark_sent(start);
+        assert_eq!(
+            pages
+                .defer_continuations(vec![page(1, 0), page(2, 9), page(3, 10)])
+                .len(),
+            1
+        );
+        assert!(pages.take_due(start + Duration::from_millis(39)).is_none());
+        assert_eq!(
+            pages
+                .take_due(start + LIST_PAGE_INTERVAL)
+                .unwrap()
+                .request_id,
+            3
+        );
+        assert!(pages.take_due(start + LIST_PAGE_INTERVAL).is_none());
     }
 
     #[test]
@@ -2603,32 +2322,6 @@ mod tests {
 
         let mut unknown = PeerMembership::AwaitingRoster(0);
         assert!(!unknown.retain(None, UNKNOWN_PEER_GRACE_MS));
-    }
-
-    #[test]
-    fn channel_selection_prefers_name_then_id() {
-        let mut client = Client::new();
-        assert!(pick_channel(&client, "").is_err(), "没有频道时必须报错");
-
-        let sync = ControlMessage {
-            protocol: protocol::PROTOCOL_VERSION,
-            request_id: 0,
-            kind: Some(Kind::ChannelSync(protocol::control::proto::ChannelSync {
-                channels: vec![protocol::control::proto::ChannelState {
-                    channel_id: 7,
-                    name: "大厅".to_owned(),
-                    channel_epoch: 3,
-                    ..Default::default()
-                }],
-                users: Vec::new(),
-                self_channel_id: 0,
-            })),
-        };
-        client.on_message(sync);
-        assert_eq!(pick_channel(&client, "").unwrap(), 7);
-        assert_eq!(pick_channel(&client, "大厅").unwrap(), 7);
-        assert_eq!(pick_channel(&client, "7").unwrap(), 7);
-        assert!(pick_channel(&client, "不存在").is_err());
     }
 
     #[test]

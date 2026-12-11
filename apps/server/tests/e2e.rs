@@ -6,7 +6,7 @@
 //!
 //! 证书是**现场用 rcgen 生成**的，所以这条测试不依赖外部 openssl，也不依赖任何网络。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -44,6 +44,18 @@ fn make_cert() -> TestCert {
     }
 }
 
+fn test_dir() -> std::path::PathBuf {
+    // Windows 的墙钟粒度可能使并行测试生成同名目录。用进程内序号隔离。
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "hushsquad-e2e-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    dir
+}
+
 /// 一个跑起来的测试服务器。
 struct Harness {
     shared: Arc<Shared>,
@@ -57,19 +69,12 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
+        Self::start_with_limits(control::HandshakeLimits::default()).await
+    }
+
+    async fn start_with_limits(limits: control::HandshakeLimits) -> Self {
         let cert = make_cert();
-        // 目录名必须**每个测试唯一**。曾经用的是 `pid + SystemTime::now().as_nanos()`，
-        // 而 Windows 的墙钟粒度在没提升定时器时是 15.6 ms —— 两个测试线程落在同一个时钟
-        // 刻度上就会拿到**同一个目录**，于是 A 的证书和 B 的私钥互相覆盖，服务器拿一对不匹配
-        // 的密钥去握手，客户端报 `InvalidCertificate(BadSignature)`。症状是「随机一条 e2e 挂掉、
-        // 换一条再跑就换成另一条挂」——机器一忙（比如同时在跑长跑基准）就更容易复现。
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hushsquad-e2e-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let dir = test_dir();
         let cert_path = dir.join("cert.pem");
         let key_path = dir.join("key.pem");
         std::fs::write(&cert_path, &cert.cert_pem).expect("写证书");
@@ -103,7 +108,7 @@ impl Harness {
 
         let _voice = voice::serve(udp, Arc::clone(&shared));
         let (listener, control_addr) = control::bind("127.0.0.1:0").await.expect("绑控制面");
-        let _control = control::serve(listener, Arc::clone(&shared), acceptor);
+        let _control = control::serve_with_limits(listener, Arc::clone(&shared), acceptor, limits);
 
         Self {
             shared,
@@ -134,6 +139,8 @@ struct Client {
     tls: tokio_rustls::client::TlsStream<TcpStream>,
     udp: UdpSocket,
     framer: Framer,
+    messages: VecDeque<ControlMessage>,
+    announced_voice_addr: std::net::SocketAddr,
     keys: VoiceKeys,
     session_id: u64,
     sender_id: u32,
@@ -147,24 +154,32 @@ struct Client {
 impl Client {
     async fn connect(harness: &Harness, user: &str, password: &str) -> Self {
         let mut client = Self::open(harness).await;
-        client.send_control(client.auth(user, password)).await;
-        let result = client
+        client.authenticate(user, password).await;
+        client
+    }
+
+    async fn authenticate(&mut self, user: &str, password: &str) {
+        self.send_control(self.auth(user, password)).await;
+        let result = self
             .expect(|m| matches!(m.kind, Some(Kind::AuthResult(_))))
             .await;
         let Some(Kind::AuthResult(result)) = result.kind else {
             unreachable!()
         };
         assert!(result.ok, "{user} 认证失败：{}", result.message);
-        client
     }
 
     async fn open(harness: &Harness) -> Self {
-        let tcp = TcpStream::connect(harness.control_addr)
-            .await
-            .expect("连控制面");
+        let client = Self::open_at(harness.control_addr, harness.roots()).await;
+        assert_eq!(client.announced_voice_addr, harness.voice_addr);
+        client
+    }
+
+    async fn open_at(control_addr: std::net::SocketAddr, roots: rustls::RootCertStore) -> Self {
+        let tcp = TcpStream::connect(control_addr).await.expect("连控制面");
         let connector = TlsConnector::from(Arc::new(
             rustls::ClientConfig::builder()
-                .with_root_certificates(harness.roots())
+                .with_root_certificates(roots)
                 .with_no_client_auth(),
         ));
         let name = ServerName::try_from("localhost").expect("服务器名");
@@ -176,6 +191,8 @@ impl Client {
             tls,
             udp,
             framer: Framer::new(),
+            messages: VecDeque::new(),
+            announced_voice_addr: control_addr,
             keys: VoiceKeys::zeroed(),
             session_id: 0,
             sender_id: 0,
@@ -196,7 +213,9 @@ impl Client {
         client.sender_id = hello.sender_id;
         client.voice_token =
             <[u8; 16]>::try_from(hello.voice_token.as_slice()).expect("token 16 B");
-        assert_eq!(hello.voice_port as u16, harness.voice_addr.port());
+        client
+            .announced_voice_addr
+            .set_port(u16::try_from(hello.voice_port).expect("语音端口"));
 
         // 导出语音密钥：上下文必须和服务器算的一模一样。
         let context = transport::exporter_context(client.session_id, &client.voice_token);
@@ -255,7 +274,7 @@ impl Client {
         let fut = async {
             let mut buf = vec![0u8; 8192];
             loop {
-                while let Some(msg) = self.framer.poll_frame().expect("分帧") {
+                while let Some(msg) = self.messages.pop_front() {
                     self.roster.apply(&msg);
                     if predicate(&msg) {
                         return msg;
@@ -263,7 +282,10 @@ impl Client {
                 }
                 let n = self.tls.read(&mut buf).await.expect("读控制面");
                 assert!(n > 0, "服务器关了连接");
-                self.framer.push(&buf[..n]).expect("入缓冲");
+                let mut chunk = &buf[..n];
+                while let Some(msg) = self.framer.consume(&mut chunk).expect("分帧") {
+                    self.messages.push_back(msg);
+                }
             }
         };
         tokio::time::timeout(TIMEOUT, fut)
@@ -376,6 +398,131 @@ impl Client {
         packet.payload().to_vec()
     }
 }
+#[tokio::test]
+async fn production_start_announces_the_actual_udp_port() {
+    use hushsquad_server::{SqliteAuth, config::Config};
+
+    let dir = test_dir();
+    let cert = make_cert();
+    let mut config = Config {
+        cert: dir.join("cert.pem"),
+        key: dir.join("key.pem"),
+        db: dir.join("server.db"),
+        control_bind: "127.0.0.1:0".to_owned(),
+        ..Config::default()
+    };
+    std::fs::write(&config.cert, &cert.cert_pem).unwrap();
+    std::fs::write(&config.key, &cert.key_pem).unwrap();
+    let auth = SqliteAuth::open(&config.db, true, 200).unwrap();
+    let hash = UserDb::hash_password("alice-pw").unwrap();
+    auth.with_store(|store| store.add_user("alice", &hash, server_core::perms::MEMBER))
+        .unwrap();
+    drop(auth);
+
+    for expected_port in [Some(64_739), None] {
+        if expected_port.is_none() {
+            config.voice_bind = "127.0.0.1:0".to_owned();
+        }
+        let running = hushsquad_server::start(&config).await.unwrap();
+        assert_ne!(running.voice_addr.port(), 0);
+        if let Some(port) = expected_port {
+            assert_eq!(running.voice_addr.port(), port);
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der.clone()).unwrap();
+        let mut alice = Client::open_at(running.control_addr, roots).await;
+        assert_eq!(alice.announced_voice_addr.port(), running.voice_addr.port());
+        alice.authenticate("alice", "alice-pw").await;
+        alice.join(1).await;
+        alice.bind_voice(alice.announced_voice_addr).await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn production_restart_keeps_deleted_channel_ids_retired() {
+    use hushsquad_server::{SqliteAuth, config::Config};
+    use store::channels::{ChannelRow, ChannelSnapshot};
+
+    let dir = test_dir();
+    let cert = make_cert();
+    let config = Config {
+        cert: dir.join("cert.pem"),
+        key: dir.join("key.pem"),
+        db: dir.join("server.db"),
+        control_bind: "127.0.0.1:0".to_owned(),
+        voice_bind: "127.0.0.1:0".to_owned(),
+        ..Config::default()
+    };
+    std::fs::write(&config.cert, &cert.cert_pem).unwrap();
+    std::fs::write(&config.key, &cert.key_pem).unwrap();
+    let auth = SqliteAuth::open(&config.db, true, 200).unwrap();
+    auth.with_store(|store| {
+        let hash = UserDb::hash_password("alice-pw").unwrap();
+        store.add_user("alice", &hash, server_core::perms::OWNER_ROLE)?;
+        store.channels().replace_all(&ChannelSnapshot {
+            rows: [(1, "大厅", 0), (17, "旧房间", 1024)]
+                .into_iter()
+                .enumerate()
+                .map(|(position, (channel_id, name, max_users))| ChannelRow {
+                    channel_id,
+                    parent_id: 0,
+                    name: name.to_owned(),
+                    position: position as u32,
+                    max_users,
+                    flags: 0,
+                    description: String::new(),
+                })
+                .collect(),
+            id_high_water: 17,
+        })
+    })
+    .unwrap();
+    drop(auth);
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der).unwrap();
+    {
+        let running = hushsquad_server::start(&config).await.unwrap();
+        let mut alice = Client::open_at(running.control_addr, roots.clone()).await;
+        alice.authenticate("alice", "alice-pw").await;
+        alice.sync_roster().await;
+        assert_eq!(
+            alice.roster.channels()[&17].max_users,
+            protocol::MAX_CHANNEL_USERS
+        );
+        alice
+            .send_control(ControlMessage {
+                protocol: PROTOCOL_VERSION,
+                request_id: 5,
+                kind: Some(Kind::DeleteChannel(pb::DeleteChannel { channel_id: 17 })),
+            })
+            .await;
+        alice.sync_roster().await;
+        assert!(!alice.roster.channels().contains_key(&17));
+    }
+    {
+        let running = hushsquad_server::start(&config).await.unwrap();
+        let mut alice = Client::open_at(running.control_addr, roots).await;
+        alice.authenticate("alice", "alice-pw").await;
+        alice
+            .send_control(ControlMessage {
+                protocol: PROTOCOL_VERSION,
+                request_id: 5,
+                kind: Some(Kind::CreateChannel(pb::CreateChannel {
+                    name: "新房间".to_owned(),
+                    ..Default::default()
+                })),
+            })
+            .await;
+        alice.sync_roster().await;
+        assert_eq!(alice.roster.channels()[&18].name, "新房间");
+        assert!(alice.roster.channels().contains_key(&1));
+        assert!(!alice.roster.channels().contains_key(&17));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 两个人隔着真 TLS + 真 UDP 说话：bob 收到 alice 的帧，alice 收不到自己的。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_clients_talk_over_tls_and_udp() {
@@ -480,8 +627,8 @@ async fn a_bad_password_is_rejected_over_tls() {
         if n == 0 {
             break;
         }
-        framer.push(&buf[..n]).expect("入缓冲");
-        while let Some(msg) = framer.poll_frame().expect("分帧") {
+        let mut chunk = &buf[..n];
+        while let Some(msg) = framer.consume(&mut chunk).expect("分帧") {
             if let Some(Kind::AuthResult(result)) = msg.kind {
                 assert!(!result.ok);
                 assert_eq!(result.error_code, pb::ErrorCode::AuthFailed as u32);
@@ -619,15 +766,125 @@ impl server_core::Authenticator for Pause {
 }
 
 impl server_core::ChannelStore for Pause {
-    fn load(&self) -> Result<Vec<server_core::ChannelRow>, String> {
-        Ok(Vec::new())
+    fn load(&self) -> Result<server_core::ChannelSnapshot, String> {
+        Ok(server_core::ChannelSnapshot::default())
     }
 
-    fn save(&self, _: &[server_core::ChannelRow]) -> Result<(), String> {
+    fn save(&self, _: &server_core::ChannelSnapshot) -> Result<(), String> {
         self.wait()
             .then_some(())
             .ok_or_else(|| "没有收到测试释放信号".to_owned())
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handshake_deadlines_release_capacity_and_keep_voice_working() {
+    let harness = Harness::start_with_limits(control::HandshakeLimits {
+        max_pending: 1,
+        tls_timeout: Duration::from_secs(2),
+        auth_timeout: Duration::from_secs(4),
+    })
+    .await;
+    let mut alice = Client::connect(&harness, "alice", "alice-pw").await;
+    let mut bob = Client::connect(&harness, "bob", "bob-pw").await;
+    alice.join(1).await;
+    bob.join(1).await;
+    alice.sync_epoch().await;
+    alice.bind_voice(harness.voice_addr).await;
+    bob.bind_voice(harness.voice_addr).await;
+
+    // 一个 TCP 客户端未开始 TLS，须按 TLS 期限关闭，且不分配核心会话。
+    let mut tcp = TcpStream::connect(harness.control_addr).await.unwrap();
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), tcp.read(&mut byte))
+            .await
+            .expect("等待 TLS 期限")
+            .expect("被关闭的 TCP"),
+        0
+    );
+    assert_eq!(harness.shared.server.lock().unwrap().session_count(), 2);
+
+    let (auth, auth_started, finish_auth) = Pause::new();
+    harness
+        .shared
+        .server
+        .lock()
+        .unwrap()
+        .set_authenticator(Box::new(auth));
+    let mut carol = Client::open(&harness).await;
+    let session_id = carol.session_id;
+    carol.send_control(carol.auth("carol", "carol-pw")).await;
+    tokio::time::timeout(TIMEOUT, auth_started.notified())
+        .await
+        .unwrap();
+
+    let mut excess = TcpStream::connect(harness.control_addr).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), excess.read(&mut byte))
+            .await
+            .expect("满额时立即关闭新连接")
+            .expect("被关闭的 TCP"),
+        0
+    );
+    alice
+        .send_voice(harness.voice_addr, b"waiting-for-auth")
+        .await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), bob.recv_voice())
+            .await
+            .unwrap(),
+        b"waiting-for-auth"
+    );
+
+    let closed = tokio::time::timeout(Duration::from_secs(6), carol.tls.read(&mut byte))
+        .await
+        .expect("等待应用认证期限");
+    assert!(matches!(closed, Ok(0)) || closed.is_err());
+    assert!(
+        harness
+            .shared
+            .server
+            .lock()
+            .unwrap()
+            .session(session_id)
+            .is_none()
+    );
+    bob.send_voice(harness.voice_addr, b"after-timeout").await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), alice.recv_voice())
+            .await
+            .unwrap(),
+        b"after-timeout"
+    );
+
+    finish_auth.send(()).unwrap();
+    alice.sync_roster().await;
+    assert!(
+        !harness
+            .shared
+            .server
+            .lock()
+            .unwrap()
+            .drain_events()
+            .into_iter()
+            .any(|event| {
+                matches!(event, server_core::Event::AuthOk { session, .. } if session == session_id)
+            })
+    );
+    // 认证期限后，新连接能完成认证并使用控制面。
+    let mut db = UserDb::new();
+    db.add_user(3, "carol", "carol-pw", server_core::perms::MEMBER)
+        .unwrap();
+    harness
+        .shared
+        .server
+        .lock()
+        .unwrap()
+        .set_authenticator(Box::new(db));
+    let mut replacement = Client::connect(&harness, "carol", "carol-pw").await;
+    assert_ne!(replacement.session_id, session_id);
+    replacement.sync_roster().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

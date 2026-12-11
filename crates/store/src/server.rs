@@ -22,9 +22,8 @@
 //!
 //! # 库结构版本
 //!
-//! v1 = 账号 + 设备绑定；v2 = 加了 `channels`（P7-2）。迁移是**只加表**：
-//! 所有语句都是 `CREATE TABLE IF NOT EXISTS`，所以 v1 的库打开后自动变成 v2，
-//! 老账号一条都不动。
+//! v1 = 账号 + 设备绑定，v2 = 频道树，v3 = 频道 ID 高水位。
+//! 从 v1/v2 升级时保留已有数据，用现存的最大频道 ID 初始化高水位。
 
 use std::path::Path;
 
@@ -32,8 +31,8 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::{StoreError, open_database};
 
-/// 库结构版本。加字段就 +1 并在 [`SCHEMA`] 里写清迁移。
-const VERSION: i64 = 2;
+/// 库结构版本。修改结构时同步更新 [`SCHEMA`]。
+const VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS users (
@@ -61,6 +60,12 @@ CREATE TABLE IF NOT EXISTS channels (
     description TEXT    NOT NULL DEFAULT '',
     created_at  INTEGER NOT NULL DEFAULT (unixepoch())
 );
+CREATE TABLE IF NOT EXISTS channel_metadata (
+    singleton     INTEGER PRIMARY KEY CHECK (singleton = 1),
+    id_high_water INTEGER NOT NULL CHECK (id_high_water BETWEEN 0 AND 4294967295)
+);
+INSERT OR IGNORE INTO channel_metadata (singleton, id_high_water)
+SELECT 1, COALESCE(MAX(channel_id), 0) FROM channels;
 ";
 
 /// 一行账号。
@@ -282,6 +287,21 @@ impl ServerStore {
         Ok(rows)
     }
 
+    /// 按主键分页读取账号，`after` 不包含在结果内。
+    pub fn list_after(&self, after: i64, limit: usize) -> Result<Vec<UserRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT user_id, username, password_hash, perms, anonymous FROM users \
+             WHERE user_id > ?1 ORDER BY user_id LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![after, i64::try_from(limit).unwrap_or(i64::MAX)],
+                row_of,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// 删账号（设备绑定跟着级联删）。
     pub fn remove(&mut self, username: &str) -> Result<bool, StoreError> {
         let changed = self
@@ -444,10 +464,7 @@ mod tests {
         assert!(err.to_string().contains("v99"), "报错要说清楚版本：{err}");
     }
 
-    /// v1 的库（只有账号表）升上来之后：账号还在、频道表被建出来、版本号是 2。
-    ///
-    /// 这条测试守的是「老服务器装上新程序还能用」——迁移里任何一个
-    /// `DROP` / `ALTER` 都会让它红。
+    /// 从 v1 升级时保留账号并初始化频道快照和高水位。
     #[test]
     fn a_v1_database_gains_the_channel_table_without_losing_accounts() {
         const V1: &str = "
@@ -485,17 +502,53 @@ mod tests {
         let store = ServerStore::open(&path).expect("打开老库");
         let alice = store.find("alice").expect("查").expect("老账号必须还在");
         assert_eq!(alice.perms, 255);
-        assert!(
-            store.channels().load().expect("读频道").is_empty(),
-            "新表应当是空的，而不是报错"
-        );
+        let snapshot = store.channels().load().expect("读频道");
+        assert_eq!(snapshot, crate::channels::ChannelSnapshot::default());
 
         let conn = rusqlite::Connection::open(&path).expect("再开一次读版本");
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("读版本");
-        assert_eq!(version, 2);
+        assert_eq!(version, VERSION);
         drop(conn);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_v2_database_keeps_live_ids_and_persists_the_high_water_mark_on_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "hushsquad-store-v2-{}-{:?}.db",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            // 复用原有 v2 的列定义，只运行高水位表之前的建表语句。
+            let (v2, _) = SCHEMA
+                .split_once("CREATE TABLE IF NOT EXISTS channel_metadata")
+                .unwrap();
+            crate::migrate(&conn, v2, 2).unwrap();
+            conn.execute_batch(
+                "INSERT INTO channels (channel_id, name, max_users) VALUES
+                                (1, '大厅', 0), (17, '旧房', 1024)",
+            )
+            .unwrap();
+        }
+        {
+            let store = ServerStore::open(&path).unwrap();
+            let mut snapshot = store.channels().load().unwrap();
+            assert_eq!(snapshot.id_high_water, 17);
+            assert_eq!(snapshot.rows[1].max_users, 1024);
+            snapshot.rows.pop();
+            store.channels().replace_all(&snapshot).unwrap();
+        }
+        {
+            let store = ServerStore::open(&path).unwrap();
+            let snapshot = store.channels().load().unwrap();
+            assert_eq!(snapshot.rows.len(), 1);
+            assert_eq!(snapshot.rows[0].channel_id, 1);
+            assert_eq!(snapshot.id_high_water, 17);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }

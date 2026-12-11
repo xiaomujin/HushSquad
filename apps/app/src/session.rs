@@ -16,8 +16,9 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::thread;
+
+use hushsquad_client::Cancellation;
 
 use hushsquad_client::config::Config;
 use hushsquad_client::host::{
@@ -31,20 +32,17 @@ use tauri::ipc::Channel;
 /// 这时丢最旧的比无限增长好（静音这种指令只需要最后一条）。
 const COMMAND_QUEUE: usize = 64;
 
-/// 停会话时最多等多久。等不到就不等了 —— 卡在握手里的线程不能冻住界面。
-const STOP_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// 会话线程与外壳之间的观察点：**除了推给前端的事件**，还要留下「跑过哪些阶段」和
 /// 「最后在哪个频道」。断线重连（B2）只靠它判断该不该重连、重连之后回哪个频道。
 #[derive(Debug, Default)]
 pub struct Watcher {
     /// 会话线程退出了吗。
     finished: AtomicBool,
-    /// 这条会话**曾经**进过频道吗。它决定「掉线要不要重连」：
-    /// 一次都没连上，说明是密码错了、证书变了、地址不通——重试只会把同一个错误
-    /// 重复十遍，不如直接把原因摆给用户。
+    /// 这条会话曾经完成启动吗。认证和语音绑定通过、停在大厅也算一次成功。
     reached: AtomicBool,
-    /// 最后所在的频道 id（0 = 还不知道）。
+    /// 上一次确认的状态是否在频道里，换房请求在途不改变此值。
+    in_room: AtomicBool,
+    /// 最后确认的频道 id（0 = 尚未加入频道）。
     channel: AtomicU32,
     /// 最后一个阶段，只用于诊断。
     phase: AtomicU8,
@@ -58,9 +56,9 @@ impl Watcher {
         self.finished.load(Ordering::Acquire)
     }
 
-    /// 这条会话曾经进过频道吗。
+    /// 这条会话曾经完成启动吗。
     #[must_use]
-    pub fn reached_channel(&self) -> bool {
+    pub fn reached_session(&self) -> bool {
         self.reached.load(Ordering::Acquire)
     }
 
@@ -100,7 +98,7 @@ fn phase_code(phase: Phase) -> u8 {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
     /// 低频状态（阶段 / 频道 / 成员 / 自己的静音闭听）。
-    State(StateView),
+    State(Box<StateView>),
     /// 20 Hz 电平。
     Meters(MetersView),
     /// 5 s 网络数字。
@@ -187,7 +185,7 @@ struct Bridge {
     voice: Mutex<Option<Command>>,
     local: SharedLocalSettings,
     ptt: Arc<PttInput>,
-    stopping: AtomicBool,
+    cancellation: Cancellation,
 }
 
 impl Bridge {
@@ -213,52 +211,73 @@ struct HostRef {
 
 impl Host for HostRef {
     fn state(&self, state: &StateView) {
+        if self.signals.stopping() {
+            return;
+        }
         // 观察点先更新：重连要用它，而推给前端的那份可能因为窗口关闭而失败。
         self.watcher
             .phase
             .store(phase_code(state.phase), Ordering::Release);
-        if state.phase == Phase::InChannel && !self.watcher.reached.swap(true, Ordering::AcqRel) {
+        let usable = matches!(state.phase, Phase::Connected | Phase::InChannel);
+        let in_channel = state.phase == Phase::InChannel;
+        if usable {
+            self.watcher.reached.store(true, Ordering::Release);
+        }
+        if in_channel && state.self_channel != 0 {
+            self.watcher
+                .channel
+                .store(state.self_channel, Ordering::Release);
+        }
+        // 换房请求尚未确认时保持当前按键状态，确认后的大厅或频道状态再同步。
+        if usable && self.watcher.in_room.swap(in_channel, Ordering::AcqRel) != in_channel {
             let app_state = self.app.state::<crate::ipc::AppState>();
             if let Err(message) = crate::ptt::sync(&self.app, app_state.inner()) {
                 self.notice(&message);
             }
         }
-        if state.phase == Phase::InChannel && state.self_channel != 0 {
-            self.watcher
-                .channel
-                .store(state.self_channel, Ordering::Release);
-        }
-        // 重连期间，每一次尝试都会推一串中间状态（authenticating / error），
-        // 而这些快照的成员表是**空的**——推到界面上就会把频道树和席位清空，
-        // 看起来像「房间没了」。所以重连期间只放行 `in_channel` 那一条：
-        // 它带着完整快照，界面一收到就恢复成真的。
+        // 只有启动完成后的快照才能替换重连期间保留的频道树。
         if state.phase == Phase::Error
-            && (self.watcher.terminal_error().is_some() || self.watcher.reached_channel())
+            && (self.watcher.terminal_error().is_some() || self.watcher.reached_session())
         {
-            return; // 监督器会发布重连阶段或原始终态原因。
+            return;
         }
-        if self.signals.suppress_errors() && state.phase != Phase::InChannel {
+        if self.signals.suppress_errors() && !usable {
             return;
         }
         // 前端窗口关了/正在导航时 `send` 会失败；这不是错误，丢掉就行。
-        let _ = self.bridge.events.send(Event::State(state.clone()));
+        let _ = self
+            .bridge
+            .events
+            .send(Event::State(Box::new(state.clone())));
     }
 
     fn meters(&self, meters: &MetersView) {
+        if self.signals.stopping() {
+            return;
+        }
         let _ = self.bridge.events.send(Event::Meters(meters.clone()));
     }
 
     fn net(&self, net: &NetView) {
+        if self.signals.stopping() {
+            return;
+        }
         let _ = self.bridge.events.send(Event::Net(net.clone()));
     }
 
     fn accounts(&self, accounts: &[AccountView]) {
+        if self.signals.stopping() {
+            return;
+        }
         let _ = self.bridge.events.send(Event::Accounts {
             accounts: accounts.to_vec(),
         });
     }
 
     fn notice(&self, message: &str) {
+        if self.signals.stopping() {
+            return;
+        }
         let _ = self.bridge.events.send(Event::Notice {
             message: message.to_owned(),
         });
@@ -287,9 +306,6 @@ impl Host for HostRef {
     }
 
     fn command(&self) -> Option<Command> {
-        if self.bridge.stopping.load(Ordering::Acquire) {
-            return Some(Command::Disconnect);
-        }
         if let Some(command) = self.bridge.voice.lock().ok()?.take() {
             return Some(command);
         }
@@ -301,7 +317,6 @@ impl Host for HostRef {
 pub struct Session {
     bridge: Arc<Bridge>,
     watcher: Arc<Watcher>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl Session {
@@ -315,14 +330,14 @@ impl Session {
         app: tauri::AppHandle,
         signals: Arc<crate::supervisor::Signals>,
         local: SharedLocalSettings,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let bridge = Arc::new(Bridge {
             events,
             commands: Mutex::new(VecDeque::new()),
             voice: Mutex::default(),
             local,
             ptt: Arc::default(),
-            stopping: AtomicBool::default(),
+            cancellation: Cancellation::default(),
         });
         let watcher = Arc::new(Watcher::default());
         let host = Arc::clone(&bridge);
@@ -330,7 +345,8 @@ impl Session {
         let watcher_for_host = Arc::clone(&watcher);
         let watcher_for_thread = Arc::clone(&watcher);
         let signals_for_host = Arc::clone(&signals);
-        let thread = thread::Builder::new()
+        let cancellation = bridge.cancellation.clone();
+        thread::Builder::new()
             .name("hushsquad-session".to_owned())
             .spawn(move || {
                 let outcome = tokio::runtime::Builder::new_current_thread()
@@ -338,7 +354,7 @@ impl Session {
                     .build()
                     .map_err(|error| format!("起运行时失败：{error}"))
                     .and_then(|runtime| {
-                        runtime.block_on(hushsquad_client::run_with(
+                        let result = runtime.block_on(hushsquad_client::run_with_cancellation(
                             cfg,
                             Some(Box::new(HostRef {
                                 bridge: host,
@@ -346,7 +362,11 @@ impl Session {
                                 signals: signals_for_host,
                                 app: app.clone(),
                             })),
-                        ))
+                            cancellation,
+                        ));
+                        // 系统 DNS 通过阻塞线程执行。取消或超时后，运行时无需等待其返回。
+                        runtime.shutdown_background();
+                        result
                     });
                 if let Err(error) = outcome {
                     // 界面上已经看到 `phase = error` 了；控制台这份是给开发者的。
@@ -356,12 +376,8 @@ impl Session {
                 watcher_for_thread.finished.store(true, Ordering::Release);
                 crate::ptt::sync_after_session_change(&app);
             })
-            .ok();
-        Self {
-            bridge,
-            watcher,
-            thread,
-        }
+            .map_err(|error| format!("起会话线程失败：{error}"))?;
+        Ok(Self { bridge, watcher })
     }
 
     /// 这条会话的观察点（重连监督线程用）。
@@ -394,29 +410,16 @@ impl Session {
         Arc::clone(&self.bridge.ptt)
     }
 
-    /// 让会话退出，最多等 [`STOP_TIMEOUT`]。
-    ///
-    /// 等不到就返回 —— 一个卡在 TLS 握手里的线程不应该冻住界面；它自己会在超时后退出。
-    pub fn stop(mut self) {
-        self.bridge.stopping.store(true, Ordering::Release);
+    /// 唤醒网络等待并释放本次 PTT，回收由会话线程负责。
+    pub fn stop(self) {
+        self.bridge.cancellation.cancel();
         self.bridge.ptt.reset();
-        if let Some(thread) = self.thread.take() {
-            let deadline = Instant::now() + STOP_TIMEOUT;
-            while !self.watcher.is_finished() {
-                if Instant::now() >= deadline {
-                    // 不等了。线程会在自己的超时（握手 10 s）后收尾。
-                    return;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            let _ = thread.join();
-        }
     }
 
     /// 会话已成功进入频道，并且还没有退出。
     #[must_use]
     pub fn is_in_channel(&self) -> bool {
-        self.watcher.reached_channel() && !self.watcher.is_finished()
+        self.watcher.in_room.load(Ordering::Acquire) && !self.watcher.is_finished()
     }
 
     /// 会话线程是否已经退出。

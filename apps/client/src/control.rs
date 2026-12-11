@@ -18,9 +18,12 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use store::client::{ClientStore, fingerprint_of, format_fingerprint};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
+
+use crate::Cancellation;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls;
@@ -31,6 +34,10 @@ use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{DigitallySignedStruct, Error, SignatureScheme};
+
+pub(crate) const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_TIMEOUT: Duration = Duration::from_secs(5);
+const TLS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// ALPN 协议名（协议草案 §0），必须与服务器一致。
 pub const ALPN: &[u8] = b"hushsquad/1";
@@ -118,9 +125,24 @@ pub async fn connect(
     trust: &Trust,
     server_name: &str,
 ) -> Result<(TlsStream<TcpStream>, std::net::SocketAddr), String> {
+    connect_cancellable(addr, trust, server_name, &Cancellation::default()).await
+}
+
+pub(crate) async fn connect_cancellable(
+    addr: &str,
+    trust: &Trust,
+    server_name: &str,
+    cancellation: &Cancellation,
+) -> Result<(TlsStream<TcpStream>, std::net::SocketAddr), String> {
     let config = client_config(trust)?;
-    let tcp = TcpStream::connect(addr)
+    let addresses: Vec<_> = tokio::time::timeout(DNS_TIMEOUT, lookup_host(addr))
         .await
+        .map_err(|_| format!("解析服务器地址超时：{addr}"))?
+        .map_err(|e| format!("解析服务器地址 {addr} 失败：{e}"))?
+        .collect();
+    let tcp = tokio::time::timeout(TCP_TIMEOUT, TcpStream::connect(addresses.as_slice()))
+        .await
+        .map_err(|_| format!("TCP 连接超时：{addr}"))?
         .map_err(|e| format!("连不上 {addr}：{e}"))?;
     let peer = tcp
         .peer_addr()
@@ -129,9 +151,9 @@ pub async fn connect(
     tcp.set_nodelay(true).ok();
     let name = ServerName::try_from(server_name.to_owned())
         .map_err(|e| format!("证书名 {server_name:?} 不合法：{e}"))?;
-    let stream = TlsConnector::from(config)
-        .connect(name, tcp)
+    let stream = tokio::time::timeout(TLS_TIMEOUT, TlsConnector::from(config).connect(name, tcp))
         .await
+        .map_err(|_| format!("TLS 握手超时：{addr}"))?
         .map_err(explain_handshake)?;
     if let Trust::Tofu { store, host } = trust {
         let certificate = stream
@@ -141,11 +163,13 @@ pub async fn connect(
             .and_then(|certificates| certificates.first())
             .ok_or_else(|| "TLS 握手未提供服务器证书".to_owned())?;
         let fingerprint = fingerprint_of(certificate.as_ref());
-        let pinned = store
-            .lock()
-            .map_err(|_| "本地库的锁中毒了".to_owned())?
-            .pin_or_get(host, &fingerprint)
-            .map_err(|error| format!("保存服务器指纹失败：{error}"))?;
+        let pinned = cancellation.while_active(|| {
+            store
+                .lock()
+                .map_err(|_| "本地库的锁中毒了".to_owned())?
+                .pin_or_get(host, &fingerprint)
+                .map_err(|error| format!("保存服务器指纹失败：{error}"))
+        })?;
         if pinned != fingerprint {
             return Err(explain_handshake(fingerprint_mismatch(
                 &pinned,

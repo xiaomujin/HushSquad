@@ -97,6 +97,8 @@ pub struct Session {
     pub channel: Option<ChannelId>,
     /// 握手状态。
     pub state: SessionState,
+    /// 双方协商的控制和语音能力。
+    pub(crate) caps: u64,
     /// 自己静音。
     pub self_mute: bool,
     /// 自己闭麦（不收任何人的语音）。

@@ -36,11 +36,20 @@ pub struct ChannelRow {
     pub description: String,
 }
 
+/// 一次持久化提交包含整棵树和已发出的最大频道 ID（含已删除的频道）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelSnapshot {
+    /// 当前频道树。
+    pub rows: Vec<ChannelRow>,
+    /// 已发出的最大频道 ID。全新数据库为 0。
+    pub id_high_water: ChannelId,
+}
+
 /// 频道树的存取。
 pub trait ChannelStore: core::fmt::Debug + Send + Sync {
-    /// 读出整棵树（顺序无所谓，`Server` 会按 `parent` + `position` 自己排）。
-    fn load(&self) -> Result<Vec<ChannelRow>, String>;
+    /// 读取同一版本的树和 ID 高水位。
+    fn load(&self) -> Result<ChannelSnapshot, String>;
 
-    /// 用这一份快照替换整张表。
-    fn save(&self, rows: &[ChannelRow]) -> Result<(), String>;
+    /// 原子提交当前的树和 ID 高水位。
+    fn save(&self, snapshot: &ChannelSnapshot) -> Result<(), String>;
 }

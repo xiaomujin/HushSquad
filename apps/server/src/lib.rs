@@ -311,7 +311,8 @@ fn list_channels(config: &Config) -> Result<(), String> {
     let auth = open_store(config)?;
     let rows = auth
         .inner()
-        .with_store(|store| store.channels().load().map_err(|e| e.to_string()))?;
+        .with_store(|store| store.channels().load().map_err(|e| e.to_string()))?
+        .rows;
     if rows.is_empty() {
         println!("库里还没有频道。服务器下次启动时会按 --channel 建一批。");
         return Ok(());
@@ -341,10 +342,15 @@ fn list_channels(config: &Config) -> Result<(), String> {
             } else {
                 ""
             };
-            let cap = if row.max_users == 0 {
+            let cap = if !kind.is_empty() {
                 String::new()
+            } else if row.max_users == 0 {
+                format!("（默认上限 {} 人）", protocol::DEFAULT_CHANNEL_USERS)
             } else {
-                format!("（上限 {} 人）", row.max_users)
+                format!(
+                    "（上限 {} 人）",
+                    row.max_users.min(protocol::MAX_CHANNEL_USERS)
+                )
             };
             println!("{indent}{} {kind}{}{cap}", row.position, row.name);
             walk(by_parent, row.channel_id, depth + 1, budget - 1);
@@ -355,9 +361,40 @@ fn list_channels(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// 已启动的服务器。丢弃句柄会停止接收新的控制连接和语音包。
+pub struct RunningServer {
+    /// 控制面实际绑定地址。
+    pub control_addr: std::net::SocketAddr,
+    /// 语音面实际绑定地址。
+    pub voice_addr: std::net::SocketAddr,
+    shared: Arc<Shared>,
+    control: tokio::task::JoinHandle<()>,
+    voice: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.control.abort();
+        self.voice.abort();
+    }
+}
+
 /// 按配置跑起来，直到 Ctrl-C。
 pub fn run(config: Config) -> Result<(), String> {
-    let auth = open_store(&config)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("建 tokio runtime 失败：{e}"))?;
+    runtime.block_on(async move {
+        let running = start(&config).await?;
+        metrics_loop(Arc::clone(&running.shared)).await;
+        Ok(())
+    })
+}
+
+/// 启动生产控制面和语音面，返回实际监听地址及任务句柄。
+pub async fn start(config: &Config) -> Result<RunningServer, String> {
+    let auth = open_store(config)?;
     let info = cert::ensure(&config.cert, &config.key)?;
     let tls = control::load_tls(&config.cert, &config.key)?;
     // 老库升级：以前没有「服主」这个概念，这里补一个，否则服务器没人能管。
@@ -368,89 +405,90 @@ pub fn run(config: Config) -> Result<(), String> {
     // 以前这里猜一个本机 IP，云主机上猜出来是 10.x，客户端照着连就永远通不了。
     // 只有语音面真的在另一台机器 / 另一个对外 IP 时，才需要 --voice-host 显式指定。
     let voice_host = config.voice_host.clone().unwrap_or_default();
-    let voice_port = config.voice_port();
+    let (udp, voice_addr) = voice::bind(&config.voice_bind).await?;
+    let voice_port = config.announced_voice_port(voice_addr.port());
+    let (listener, control_addr) = control::bind(&config.control_bind).await?;
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("建 tokio runtime 失败：{e}"))?;
+    let mut server = Server::new(server_core::ServerConfig {
+        voice_host: voice_host.clone(),
+        voice_port,
+        ..server_core::ServerConfig::default()
+    });
+    // 认证器与账号管理必须是**同一个**实例：改完权限，认证读到的得是新库。
+    server.set_authenticator(Box::new(auth.clone()));
+    server.set_user_admin(Box::new(auth.clone()));
+    // 频道树也走同一个库。先读，库里是空的才按 --channel 建一批（并立刻落盘）。
+    server.set_channel_store(Box::new(auth.clone()));
+    let restored = server.restore_channels()?;
+    let channel_note = if restored > 0 {
+        format!("{restored} 个（从库里读出来的）")
+    } else {
+        for name in &config.channels {
+            server
+                .try_add_channel(0, name.clone())
+                .ok_or_else(|| "频道 ID 已耗尽，无法初始化频道".to_owned())?;
+        }
+        server.persist_channels()?;
+        format!("{}（首次建库，已写进库）", config.channels.join("、"))
+    };
 
-    runtime.block_on(async move {
-        let mut server = Server::new(server_core::ServerConfig {
-            voice_host: voice_host.clone(),
-            voice_port,
-            ..server_core::ServerConfig::default()
-        });
-        // 认证器与账号管理必须是**同一个**实例：改完权限，认证读到的得是新库。
-        server.set_authenticator(Box::new(auth.clone()));
-        server.set_user_admin(Box::new(auth.clone()));
-        // 频道树也走同一个库。先读，库里是空的才按 --channel 建一批（并立刻落盘）。
-        server.set_channel_store(Box::new(auth.clone()));
-        let restored = server.restore_channels()?;
-        let channel_note = if restored > 0 {
-            format!("{restored} 个（从库里读出来的）")
+    let shared = Arc::new(Shared {
+        server: Mutex::new(server),
+        outbox: Mutex::new(std::collections::BTreeMap::new()),
+        voice_host: voice_host.clone(),
+        voice_port,
+        metrics_interval: config.metrics_interval.unwrap_or(Duration::from_secs(3600)),
+        connections: AtomicU64::new(0),
+    });
+
+    let voice = voice::serve(udp, Arc::clone(&shared));
+    let control = control::serve(listener, Arc::clone(&shared), tls);
+
+    println!("HushSquad 服务器已启动");
+    println!("  控制面    {control_addr}");
+    let announced = if voice_host.is_empty() {
+        // 空 = 客户端沿用自己连控制面用的地址，这里没有具体主机可打印。
+        format!("跟随客户端（端口 {voice_port}）")
+    } else {
+        format!("{voice_host}:{voice_port}")
+    };
+    println!("  语音面    {voice_addr}（对外宣告 {announced}）");
+    println!("  账号库    {}", config.db.display());
+    println!("  频道      {channel_note}");
+    if restored > 0 && config.channels != vec!["大厅".to_owned()] {
+        println!("            （--channel 只在首次建库时生效，库里已经有频道了，本次忽略）");
+    }
+    println!(
+        "  匿名登录  {}",
+        if config.allow_anonymous {
+            format!("允许（上限 {} 个）", config.max_anonymous)
         } else {
-            for name in &config.channels {
-                server.add_channel(0, name.clone());
-            }
-            server.persist_channels()?;
-            format!("{}（首次建库，已写进库）", config.channels.join("、"))
-        };
-
-        let shared = Arc::new(Shared {
-            server: Mutex::new(server),
-            outbox: Mutex::new(std::collections::BTreeMap::new()),
-            voice_host: voice_host.clone(),
-            voice_port,
-            metrics_interval: config.metrics_interval.unwrap_or(Duration::from_secs(3600)),
-            connections: AtomicU64::new(0),
-        });
-
-        // 语音面任务一直跑到进程结束；句柄留着只为「别让它被提前 drop」。
-        let _voice = voice::spawn(Arc::clone(&shared), config.voice_bind.clone()).await?;
-        let control = control::spawn(Arc::clone(&shared), tls, config.control_bind.clone()).await?;
-
-        println!("HushSquad 服务器已启动");
-        println!("  控制面    {}", config.control_bind);
-        let announced = if voice_host.is_empty() {
-            // 空 = 客户端沿用自己连控制面用的地址，这里没有具体主机可打印。
-            format!("跟随客户端（端口 {voice_port}）")
-        } else {
-            format!("{voice_host}:{voice_port}")
-        };
-        println!("  语音面    {}（对外宣告 {announced}）", config.voice_bind);
-        println!("  账号库    {}", config.db.display());
-        println!("  频道      {channel_note}");
-        if restored > 0 && config.channels != vec!["大厅".to_owned()] {
-            println!("            （--channel 只在首次建库时生效，库里已经有频道了，本次忽略）");
+            "不允许".to_owned()
         }
-        println!(
-            "  匿名登录  {}",
-            if config.allow_anonymous {
-                format!("允许（上限 {} 个）", config.max_anonymous)
-            } else {
-                "不允许".to_owned()
-            }
-        );
-        println!("  证书      {}", config.cert.display());
-        println!(
-            "  指纹      {}",
-            cert::format_fingerprint(&info.fingerprint)
-        );
-        if info.generated {
-            println!("            （刚生成；客户端第一次连会自动记住它）");
-        }
-        if let Some(owner) = &promoted {
-            println!("  服主      {owner}（库里原本没有服主，自动提的；用 promote 换人）");
-        }
+    );
+    println!("  证书      {}", config.cert.display());
+    println!(
+        "  指纹      {}",
+        cert::format_fingerprint(&info.fingerprint)
+    );
+    if info.generated {
+        println!("            （刚生成；客户端第一次连会自动记住它）");
+    }
+    if let Some(owner) = &promoted {
+        println!("  服主      {owner}（库里原本没有服主，自动提的；用 promote 换人）");
+    }
 
-        metrics_loop(Arc::clone(&shared), control).await;
-        Ok::<(), String>(())
+    Ok(RunningServer {
+        control_addr,
+        voice_addr,
+        shared,
+        control,
+        voice,
     })
 }
 
 /// 周期性打印指标与事件，直到收到 Ctrl-C。
-async fn metrics_loop(shared: Arc<Shared>, control: tokio::task::JoinHandle<()>) {
+async fn metrics_loop(shared: Arc<Shared>) {
     let mut ticker = tokio::time::interval(shared.metrics_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // 僵尸会话回收的节拍。5 秒一次：阈值是 45 秒，误差 5 秒无所谓，
@@ -487,5 +525,4 @@ async fn metrics_loop(shared: Arc<Shared>, control: tokio::task::JoinHandle<()>)
             }
         }
     }
-    control.abort();
 }

@@ -18,11 +18,35 @@ const FS: f32 = audio_core::SAMPLE_RATE as f32;
 /// 峰值目标：约 −6 dBFS，和真实录音的常见电平一致。
 const PEAK: f32 = 0.5;
 
+const FIXTURE_SEED: u64 = 42;
+const FIXTURE_SECONDS: u32 = 20;
+const ITEMS: [(&str, Generator, &str); 6] = [
+    ("clean", clean, "合成元音 + 慢扫频：链路不炸、增益正确"),
+    ("keyboard", keyboard, "脉冲群：非平稳瞬态压制趋势"),
+    ("fan", fan, "粉噪 + 低频加重：稳态噪声压制"),
+    ("chair", chair, "100–800 Hz 摩擦噪声：低频瞬态"),
+    ("babble", babble, "多路元音叠加：背景人声压制趋势"),
+    ("noise_only", noise_only, "白噪：音乐噪声与泄漏检测"),
+];
+
+fn generate(make: Generator, seconds: u32, seed: u64) -> Vec<f32> {
+    let mut samples = make(seconds as usize * audio_core::SAMPLE_RATE as usize, seed);
+    normalize(&mut samples, PEAK);
+    samples
+}
+
+/// 在内存中生成默认测试素材。即使调用者只取其中几秒，也按完整 20 秒生成、归一化。
+#[must_use]
+pub fn fixture(material: &str) -> Option<Vec<f32>> {
+    let (_, make, _) = ITEMS.iter().find(|(name, _, _)| *name == material)?;
+    Some(generate(*make, FIXTURE_SECONDS, FIXTURE_SEED))
+}
+
 /// `testkit gen --out <dir> [--seed 42] [--seconds 20]`
 pub fn main(args: &[String]) -> Result<(), String> {
-    let mut out_dir = "testdata/synthetic".to_owned();
-    let mut seed = 42_u64;
-    let mut seconds = 20_u32;
+    let mut out_dir = crate::SYNTHETIC_DIR.to_owned();
+    let mut seed = FIXTURE_SEED;
+    let mut seconds = FIXTURE_SECONDS;
 
     let mut i = 0;
     while i < args.len() {
@@ -46,36 +70,10 @@ pub fn main(args: &[String]) -> Result<(), String> {
     }
 
     let dir = Path::new(&out_dir);
-    let n = (seconds as usize) * audio_core::SAMPLE_RATE as usize;
-    let items: [(&str, Generator, &str); 6] = [
-        (
-            "clean_48k_mono.wav",
-            clean,
-            "合成元音 + 慢扫频：链路不炸、增益正确",
-        ),
-        (
-            "keyboard_48k_mono.wav",
-            keyboard,
-            "脉冲群：非平稳瞬态压制趋势",
-        ),
-        ("fan_48k_mono.wav", fan, "粉噪 + 低频加重：稳态噪声压制"),
-        ("chair_48k_mono.wav", chair, "100–800 Hz 摩擦噪声：低频瞬态"),
-        (
-            "babble_48k_mono.wav",
-            babble,
-            "多路元音叠加：背景人声压制趋势",
-        ),
-        (
-            "noise_only_48k_mono.wav",
-            noise_only,
-            "白噪：音乐噪声与泄漏检测",
-        ),
-    ];
-
-    for (name, make, note) in items {
-        let mut samples = make(n, seed);
-        normalize(&mut samples, PEAK);
-        let path = dir.join(name);
+    for (material, make, note) in ITEMS {
+        let samples = generate(make, seconds, seed);
+        let name = format!("{material}_48k_mono.wav");
+        let path = dir.join(&name);
         wav::write_mono_f32(&path, &samples)?;
         println!(
             "gen {:<28} {:>6.2} s  {:<28} {}",

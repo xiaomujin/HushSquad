@@ -13,8 +13,9 @@
 
   let { onsettings }: { onsettings: () => void } = $props();
 
+  const chain = $derived(app.audio?.chain);
   const chainLabel = $derived(
-    app.chain.includes('dfn3') ? '高通 + DFN3' : app.chain.includes('rnn') ? '高通 + RNNoise' : '高通 + AGC2',
+    chain === 'none' ? '直通' : chain?.includes('dfn3') ? '高通 + DFN3' : chain?.includes('rnn') ? '高通 + RNNoise' : chain === 'highpass,agc2' ? '高通 + AGC2' : chain ?? '无采集处理链',
   );
   const jitter = $derived(app.net ? Math.round(app.net.jitter_ms) : 0);
   const reconnecting = $derived(app.phase === 'reconnecting');
@@ -39,6 +40,9 @@
         <span class="chip live"><span class="dot ok"></span>正在发送</span>
       {:else}
         <span class="chip"><span class="dot ok"></span>已连接</span>
+      {/if}
+      {#if app.audio?.input_fault || app.audio?.output_fault}
+        <button class="chip warn" onclick={onsettings}>音频流失效 · 查看设置</button>
       {/if}
       <span class="chip mono">{app.addr}</span>
     </div>

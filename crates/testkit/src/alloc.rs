@@ -1,4 +1,4 @@
-//! 分配计数：证明热路径零分配（P1-4 的门禁）。
+//! 分配与释放计数，用于检查实时路径的内存操作。
 //!
 //! 用一个包在系统分配器外面的 [`GlobalAlloc`] 计数器，在「每帧处理」循环前后取差值。
 //! 这条比任何代码评审都有效：`Vec::push` 扩容、`format!`、`Box::new` 只要混进热路径，差值立刻非 0。
@@ -11,6 +11,7 @@ use std::cell::Cell;
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static DEALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// 统计分配次数的全局分配器（按线程分别计数）。
@@ -31,6 +32,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _ = DEALLOCATIONS.try_with(|cell| cell.set(cell.get() + 1));
         // SAFETY: 契约由调用方保证，这里原样转发。
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -52,4 +54,10 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[must_use]
 pub fn count() -> usize {
     ALLOCATIONS.try_with(Cell::get).unwrap_or(0)
+}
+
+/// 当前线程累计调用 `dealloc` 的次数。`realloc` 由 [`count`] 独立计入。
+#[must_use]
+pub fn count_deallocations() -> usize {
+    DEALLOCATIONS.try_with(Cell::get).unwrap_or(0)
 }
