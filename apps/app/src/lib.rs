@@ -26,11 +26,7 @@ pub fn run() {
     tauri::Builder::default()
         // 全局按键说话（B1）：按下 / 松开都从系统热键来，这样窗口没有焦点（人在游戏里）
         // 也能说话。为什么只在「按住说话」模式下注册，见 `ptt.rs`。
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| ptt::on_shortcut(app, event))
-                .build(),
-        )
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             ipc::connect,

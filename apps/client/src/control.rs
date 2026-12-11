@@ -132,12 +132,40 @@ pub async fn connect(
     let stream = TlsConnector::from(config)
         .connect(name, tcp)
         .await
-        .map_err(|e| explain_handshake(e, trust))?;
+        .map_err(explain_handshake)?;
+    if let Trust::Tofu { store, host } = trust {
+        let certificate = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certificates| certificates.first())
+            .ok_or_else(|| "TLS 握手未提供服务器证书".to_owned())?;
+        let fingerprint = fingerprint_of(certificate.as_ref());
+        let pinned = store
+            .lock()
+            .map_err(|_| "本地库的锁中毒了".to_owned())?
+            .pin_or_get(host, &fingerprint)
+            .map_err(|error| format!("保存服务器指纹失败：{error}"))?;
+        if pinned != fingerprint {
+            return Err(explain_handshake(fingerprint_mismatch(
+                &pinned,
+                &fingerprint,
+            )));
+        }
+    }
     Ok((stream, peer))
 }
 
-/// 把 rustls 的握手错误翻成「该怎么办」。
-fn explain_handshake(error: std::io::Error, trust: &Trust) -> String {
+fn fingerprint_mismatch(known: &[u8; 32], observed: &[u8; 32]) -> String {
+    format!(
+        "证书指纹变了：上次是 {}，这次是 {}。",
+        format_fingerprint(known),
+        format_fingerprint(observed)
+    )
+}
+
+/// 把握手错误翻成「该怎么办」。
+fn explain_handshake(error: impl std::fmt::Display) -> String {
     let text = error.to_string();
     if text.contains("证书指纹变了") {
         return format!(
@@ -145,15 +173,7 @@ fn explain_handshake(error: std::io::Error, trust: &Trust) -> String {
              服务器换了证书？确认是你要的那台之后，用 --reset-trust 重连一次。"
         );
     }
-    if matches!(trust, Trust::Tofu { .. }) {
-        format!(
-            "TLS 握手失败：{text}\n\
-             如果服务器用的是自签证书，第一次连失败通常是因为地址与证书里的名字不一致：\
-             用 --server-name 指定证书上的名字（服务器启动时会打印可用名字）。"
-        )
-    } else {
-        format!("TLS 握手失败：{text}")
-    }
+    format!("TLS 握手失败：{text}")
 }
 
 /// 从 TLS 导出器取 64 字节，供 HKDF 派生语音密钥。
@@ -210,23 +230,10 @@ impl ServerCertVerifier for Tofu {
             .fingerprint(&self.host)
             .map_err(|e| Error::General(e.to_string()))?
         {
-            Some(known) if known == fingerprint => Ok(ServerCertVerified::assertion()),
-            Some(known) => {
-                // 用 `General` 而不是 `InvalidCertificate`：前者的文本会原样出现在
-                // 我们的错误信息里，用户才看得到「上次是 X，这次是 Y」这两串指纹。
-                Err(Error::General(format!(
-                    "证书指纹变了：上次是 {}，这次是 {}。",
-                    format_fingerprint(&known),
-                    format_fingerprint(&fingerprint)
-                )))
+            Some(known) if known != fingerprint => {
+                Err(Error::General(fingerprint_mismatch(&known, &fingerprint)))
             }
-            None => {
-                // 第一次见：记住。这是 TOFU 唯一「不做判断」的时刻。
-                store
-                    .trust(&self.host, &fingerprint)
-                    .map_err(|e| Error::General(e.to_string()))?;
-                Ok(ServerCertVerified::assertion())
-            }
+            _ => Ok(ServerCertVerified::assertion()),
         }
     }
 
@@ -338,6 +345,25 @@ mod tests {
             .is_ok()
         );
         assert!(client_config(&Trust::Insecure).is_ok());
+    }
+
+    #[test]
+    fn observing_a_first_certificate_does_not_pin_it_during_validation() {
+        let store = Arc::new(Mutex::new(ClientStore::open_memory().expect("内存库")));
+        let host = "example.test:64738";
+        // 先构造默认配置，让 rustls 和正常连接一样选择加密后端。
+        let _ = rustls::ClientConfig::builder();
+        let verifier = Tofu {
+            provider: provider().expect("加密后端"),
+            store: Arc::clone(&store),
+            host: host.to_owned(),
+        };
+        let cert = CertificateDer::from(&[1, 2, 3][..]);
+        let name = ServerName::try_from("example.test").expect("服务器名字");
+        verifier
+            .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+            .expect("首次证书允许继续验证签名");
+        assert_eq!(store.lock().unwrap().fingerprint(host).unwrap(), None);
     }
 
     #[test]

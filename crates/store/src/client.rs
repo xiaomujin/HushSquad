@@ -125,17 +125,31 @@ impl ClientStore {
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(blob.and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok()))
+        blob.map(|bytes| {
+            <[u8; 32]>::try_from(bytes.as_slice())
+                .map_err(|_| StoreError::Schema("证书指纹长度错误".to_owned()))
+        })
+        .transpose()
     }
 
-    /// 记住某个主机的证书指纹（首次连接时调用）。
-    pub fn trust(&self, host: &str, fingerprint: &[u8; 32]) -> Result<(), StoreError> {
-        self.conn.execute(
+    /// 首次使用时保存指纹，返回该主机实际存储的指纹。已有记录只能由用户显式清除。
+    pub fn pin_or_get(&self, host: &str, fingerprint: &[u8; 32]) -> Result<[u8; 32], StoreError> {
+        // 先写再读，在同一事务内序列化不同 SQLite 连接的首次保存。
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO trust (host, fingerprint) VALUES (?1, ?2) \
-             ON CONFLICT(host) DO UPDATE SET fingerprint = excluded.fingerprint",
+             ON CONFLICT(host) DO NOTHING",
             params![host, fingerprint.as_slice()],
         )?;
-        Ok(())
+        let bytes: Vec<u8> = tx.query_row(
+            "SELECT fingerprint FROM trust WHERE host = ?1",
+            params![host],
+            |row| row.get(0),
+        )?;
+        let pinned = <[u8; 32]>::try_from(bytes.as_slice())
+            .map_err(|_| StoreError::Schema("证书指纹长度错误".to_owned()))?;
+        tx.commit()?;
+        Ok(pinned)
     }
 
     /// 某个主机下发给我的设备 token（密码登录成功后服务器给的，下次免密用）。
@@ -308,7 +322,14 @@ mod tests {
         let store = ClientStore::open_memory().expect("内存库");
         let fingerprint = [5u8; 32];
         assert!(store.fingerprint("a.example:64738").unwrap().is_none());
-        store.trust("a.example:64738", &fingerprint).unwrap();
+        assert_eq!(
+            store.pin_or_get("a.example:64738", &fingerprint).unwrap(),
+            fingerprint
+        );
+        assert_eq!(
+            store.pin_or_get("a.example:64738", &[6; 32]).unwrap(),
+            fingerprint
+        );
         assert_eq!(
             store.fingerprint("a.example:64738").unwrap(),
             Some(fingerprint)
@@ -319,6 +340,36 @@ mod tests {
         );
         assert!(store.forget("a.example:64738").unwrap());
         assert!(store.fingerprint("a.example:64738").unwrap().is_none());
+    }
+
+    #[test]
+    fn concurrent_first_connections_keep_one_fingerprint() {
+        let path = std::env::temp_dir().join(format!(
+            "hushsquad-tofu-{}-{:?}.db",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let host = "a.example:64738";
+        let first = ClientStore::open(&path).unwrap();
+        let second = ClientStore::open(&path).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (left, right) = std::thread::scope(|scope| {
+            let barrier = &barrier;
+            let worker = scope.spawn(move || {
+                barrier.wait();
+                second.pin_or_get(host, &[2; 32]).unwrap()
+            });
+            barrier.wait();
+            (
+                first.pin_or_get(host, &[1; 32]).unwrap(),
+                worker.join().unwrap(),
+            )
+        });
+        assert_eq!(left, right);
+        assert!(left == [1; 32] || left == [2; 32]);
+        assert_eq!(first.fingerprint(host).unwrap(), Some(left));
+        drop(first);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

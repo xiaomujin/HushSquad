@@ -18,7 +18,7 @@
 //! 视图类型只依赖 `serde`（外壳拿它直接序列化给前端）。这样 `apps/client` 仍是
 //! 一个可以单独跑、单独测的 crate，换成别的外壳（Web / 移动 / 无头）也不用改这里。
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 // 转出去：外壳（`apps/app`）要按名字构造 `Command::SetVoice`，不该为了一个枚举
 // 再往依赖表里加 `audio-core`。说话方式的定义只有 `audio_core::gate` 一处。
@@ -291,6 +291,94 @@ pub enum Command {
     Disconnect,
 }
 
+/// 对一个成员的本机播放偏好。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalPrefs {
+    /// 音量（0–200，100 为原样）。
+    pub volume: u16,
+    /// 本机静音。
+    pub mute: bool,
+    /// 本机独听。
+    pub solo: bool,
+}
+
+impl Default for LocalPrefs {
+    fn default() -> Self {
+        Self {
+            volume: 100,
+            mute: false,
+            solo: false,
+        }
+    }
+}
+
+/// 同一次用户连接的本机状态，跨传输会话重建保留。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalSettings {
+    /// 自己静音。
+    pub muted: bool,
+    /// 自己闭听。
+    pub deafened: bool,
+    /// 按服务器账号 ID 记录的本机偏好。
+    pub users: BTreeMap<u32, LocalPrefs>,
+}
+
+impl LocalSettings {
+    /// 这条指令是否修改本机设置。
+    #[must_use]
+    pub const fn handles(command: &Command) -> bool {
+        matches!(
+            command,
+            Command::SetMute(_) | Command::SetDeafen(_) | Command::SetUser { .. }
+        )
+    }
+
+    /// 应用本机设置指令。
+    pub fn apply(&mut self, command: &Command) {
+        match *command {
+            Command::SetMute(muted) => self.muted = muted,
+            Command::SetDeafen(deafened) => self.deafened = deafened,
+            Command::SetUser {
+                user_id,
+                volume,
+                mute,
+                solo,
+            } => {
+                let prefs = self.users.entry(user_id).or_default();
+                if let Some(volume) = volume {
+                    prefs.volume = volume.min(200);
+                }
+                if let Some(mute) = mute {
+                    prefs.mute = mute;
+                }
+                if let Some(solo) = solo {
+                    prefs.solo = solo;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 一次按键采样，变化序号用于检测两个 tick 之间的松开再按下。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PttState {
+    /// 最近一次按键变化或失效的序号。
+    pub revision: u64,
+    /// 此时按键是否按住。
+    pub held: bool,
+}
+
+impl PttState {
+    /// 记录按住或松开。
+    pub fn set_held(&mut self, held: bool) {
+        if self.held != held {
+            self.held = held;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+}
+
 /// 外壳实现这个 trait，接收会话的推送并给出指令。
 ///
 /// # 纪律
@@ -311,6 +399,16 @@ pub trait Host: Send {
     /// 与 `Phase::Error` 分开：`Error` 表示会话没了，这里表示「这件事没做成，但还能继续用」。
     /// 命令行外壳不实现它（错误已经打到 stderr 了）；图形外壳拿它弹一条提示。
     fn notice(&self, _message: &str) {}
+    /// 桌面外壳可提供一份独立于普通指令队列的本机设置快照。
+    fn local_settings(&self) -> Option<Arc<LocalSettings>> {
+        None
+    }
+    /// 桌面外壳可提供不受普通队列溢出影响的按键采样。
+    fn ptt_state(&self) -> Option<PttState> {
+        None
+    }
+    /// 服务器明确终止这次逻辑连接，因此外壳不应自动重连。
+    fn terminal_error(&self, _message: &str) {}
     /// 取一条待执行指令。
     fn command(&self) -> Option<Command>;
 }

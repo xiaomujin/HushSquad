@@ -20,7 +20,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use hushsquad_client::config::Config;
-use hushsquad_client::host::{AccountView, Command, Host, MetersView, NetView, Phase, StateView};
+use hushsquad_client::host::{
+    AccountView, Command, Host, LocalSettings, MetersView, NetView, Phase, PttState, StateView,
+};
 use serde::Serialize;
 use tauri::Manager as _;
 use tauri::ipc::Channel;
@@ -46,6 +48,7 @@ pub struct Watcher {
     channel: AtomicU32,
     /// 最后一个阶段，只用于诊断。
     phase: AtomicU8,
+    terminal_error: Mutex<Option<String>>,
 }
 
 impl Watcher {
@@ -59,6 +62,14 @@ impl Watcher {
     #[must_use]
     pub fn reached_channel(&self) -> bool {
         self.reached.load(Ordering::Acquire)
+    }
+
+    /// 明确的服务器终态，不应启动自动重连。
+    pub fn terminal_error(&self) -> Option<String> {
+        self.terminal_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// 最后所在的频道 id。
@@ -122,13 +133,61 @@ pub enum Event {
     },
 }
 
-/// 会话与前端之间的桥：一个通道往外推，一个队列往里拉。
+/// 一次主动连接的本机设置，在后台重连时复用，主动连服务器时新建。
+pub type SharedLocalSettings = Arc<Mutex<Arc<LocalSettings>>>;
+
+/// PTT 事件由一次热键注册持有，失效之后旧回调无法再更改当前状态。
+#[derive(Default)]
+pub struct PttInput(Mutex<PttInner>);
+
+#[derive(Default)]
+struct PttInner {
+    generation: u64,
+    state: PttState,
+}
+
+impl PttInput {
+    pub fn reset(&self) -> u64 {
+        let mut inner = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.state.set_held(false);
+        inner.generation
+    }
+
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .generation
+            == generation
+    }
+
+    pub fn set_held(&self, generation: u64, held: bool) {
+        let mut inner = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if inner.generation == generation {
+            inner.state.set_held(held);
+        }
+    }
+
+    fn snapshot(&self) -> PttState {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .state
+    }
+}
+
+/// 会话与前端之间的桥：一个通道往外推，普通指令走队列，本机状态走快照。
 ///
 /// 「线程跑完了吗」不在这里，在 [`Watcher`]：重连监督线程要在**没有 Session 对象**
 /// 的情况下也能看这条会话死没死。
 struct Bridge {
     events: Channel<Event>,
     commands: Mutex<VecDeque<Command>>,
+    voice: Mutex<Option<Command>>,
+    local: SharedLocalSettings,
+    ptt: Arc<PttInput>,
+    stopping: AtomicBool,
 }
 
 impl Bridge {
@@ -173,16 +232,12 @@ impl Host for HostRef {
         // 而这些快照的成员表是**空的**——推到界面上就会把频道树和席位清空，
         // 看起来像「房间没了」。所以重连期间只放行 `in_channel` 那一条：
         // 它带着完整快照，界面一收到就恢复成真的。
-        if self.signals.suppress_errors() && state.phase != Phase::InChannel {
-            return;
+        if state.phase == Phase::Error
+            && (self.watcher.terminal_error().is_some() || self.watcher.reached_channel())
+        {
+            return; // 监督器会发布重连阶段或原始终态原因。
         }
-        // 已经进过频道的会话挂了：`announce` 带的是**空快照**，原样推下去会把频道树
-        // 和席位清空，看起来像「房间没了」。所以只报阶段，不动房间里的东西。
-        if state.phase == Phase::Error && self.watcher.reached_channel() {
-            let _ = self.bridge.events.send(Event::Phase {
-                phase: Phase::Error,
-                error: state.error.clone(),
-            });
+        if self.signals.suppress_errors() && state.phase != Phase::InChannel {
             return;
         }
         // 前端窗口关了/正在导航时 `send` 会失败；这不是错误，丢掉就行。
@@ -209,7 +264,35 @@ impl Host for HostRef {
         });
     }
 
+    fn local_settings(&self) -> Option<Arc<LocalSettings>> {
+        Some(
+            self.bridge
+                .local
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone(),
+        )
+    }
+
+    fn ptt_state(&self) -> Option<PttState> {
+        Some(self.bridge.ptt.snapshot())
+    }
+
+    fn terminal_error(&self, message: &str) {
+        *self
+            .watcher
+            .terminal_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(message.to_owned());
+    }
+
     fn command(&self) -> Option<Command> {
+        if self.bridge.stopping.load(Ordering::Acquire) {
+            return Some(Command::Disconnect);
+        }
+        if let Some(command) = self.bridge.voice.lock().ok()?.take() {
+            return Some(command);
+        }
         self.bridge.commands.lock().ok()?.pop_front()
     }
 }
@@ -231,13 +314,19 @@ impl Session {
         events: Channel<Event>,
         app: tauri::AppHandle,
         signals: Arc<crate::supervisor::Signals>,
+        local: SharedLocalSettings,
     ) -> Self {
         let bridge = Arc::new(Bridge {
             events,
             commands: Mutex::new(VecDeque::new()),
+            voice: Mutex::default(),
+            local,
+            ptt: Arc::default(),
+            stopping: AtomicBool::default(),
         });
         let watcher = Arc::new(Watcher::default());
         let host = Arc::clone(&bridge);
+        let ptt = Arc::clone(&bridge.ptt);
         let watcher_for_host = Arc::clone(&watcher);
         let watcher_for_thread = Arc::clone(&watcher);
         let signals_for_host = Arc::clone(&signals);
@@ -263,6 +352,7 @@ impl Session {
                     // 界面上已经看到 `phase = error` 了；控制台这份是给开发者的。
                     eprintln!("会话结束：{error}");
                 }
+                ptt.reset();
                 watcher_for_thread.finished.store(true, Ordering::Release);
                 crate::ptt::sync_after_session_change(&app);
             })
@@ -282,14 +372,34 @@ impl Session {
 
     /// 给会话发一条指令。会话每个 tick（10 ms）取一次。
     pub fn send(&self, command: Command) {
-        self.bridge.push(command);
+        if LocalSettings::handles(&command) {
+            let mut local = self
+                .bridge
+                .local
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            Arc::make_mut(&mut local).apply(&command);
+        } else if matches!(command, Command::SetVoice { .. }) {
+            *self
+                .bridge
+                .voice
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(command);
+        } else {
+            self.bridge.push(command);
+        }
+    }
+
+    pub fn ptt_input(&self) -> Arc<PttInput> {
+        Arc::clone(&self.bridge.ptt)
     }
 
     /// 让会话退出，最多等 [`STOP_TIMEOUT`]。
     ///
     /// 等不到就返回 —— 一个卡在 TLS 握手里的线程不应该冻住界面；它自己会在超时后退出。
     pub fn stop(mut self) {
-        self.bridge.push(Command::Disconnect);
+        self.bridge.stopping.store(true, Ordering::Release);
+        self.bridge.ptt.reset();
         if let Some(thread) = self.thread.take() {
             let deadline = Instant::now() + STOP_TIMEOUT;
             while !self.watcher.is_finished() {
@@ -313,5 +423,40 @@ impl Session {
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.watcher.is_finished()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_a_binding_clears_hold_and_ignores_late_events() {
+        let input = PttInput::default();
+        let old = input.reset();
+        input.set_held(old, true);
+        assert!(input.snapshot().held);
+
+        let new = input.reset();
+        assert!(!input.snapshot().held);
+        input.set_held(old, true);
+        assert!(!input.snapshot().held);
+        input.set_held(new, true);
+        input.set_held(old, false);
+        assert!(input.snapshot().held);
+        input.set_held(new, false);
+        assert!(!input.snapshot().held);
+    }
+
+    #[test]
+    fn release_and_repress_between_ticks_updates_the_snapshot() {
+        let input = PttInput::default();
+        let generation = input.reset();
+        input.set_held(generation, true);
+        let previous = input.snapshot();
+        input.set_held(generation, false);
+        input.set_held(generation, true);
+        assert!(input.snapshot().held);
+        assert_ne!(input.snapshot().revision, previous.revision);
     }
 }

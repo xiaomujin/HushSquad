@@ -1,8 +1,7 @@
 //! 全局按键说话（B1）。
 //!
 //! 这个模块只管三件事：**一个键**、**什么时候注册它**、**存哪**。门控的判定在
-//! `audio_core::TxGate`，音频与网络在 `apps/client`，这里只是把「按下 / 松开」变成
-//! 两条 `Command::SetPtt`。
+//! `audio_core::TxGate`。按键状态由当前会话独立采样，松手无需经过普通指令队列。
 //!
 //! # 为什么必须是全局热键
 //!
@@ -25,23 +24,20 @@
 //!
 //! 1. **不能在主线程上调 `register` / `unregister`**：插件把它们转到主线程执行并
 //!    `recv()` 等待，而主线程正卡在这一句上 —— 直接死锁。所以所有注册都发生在
-//!    `async` 命令（跑在 tokio 工作线程）里，热键回调里那一次「会话没了就注销」
-//!    也另起一个线程去做。
+//!    `async` 命令（跑在 tokio 工作线程）或后台会话线程里。
 //! 2. **按下事件在主线程、松开事件在另一个线程**：`global-hotkey` 收到 `WM_HOTKEY`
 //!    后在主线程发「按下」，再起一个线程每 50 ms 轮询 `GetAsyncKeyState` 直到松手。
 //!    所以松开最多晚 50 ms 才到 —— 对按住说话是听不出来的尾巴，但要写进文档，
 //!    免得有人拿它去量延迟。
 
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
 use hushsquad_client::VoiceMode;
-use hushsquad_client::host::Command;
 use tauri::{AppHandle, Manager, Runtime};
-use tauri_plugin_global_shortcut::{
-    Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutEvent, ShortcutState,
-};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 use crate::ipc::AppState;
+use crate::session::PttInput;
 
 /// 默认键。带修饰键是刻意的：裸键会把那个键从所有程序手里抢走。
 pub const DEFAULT_KEY: &str = "Ctrl+Shift+Space";
@@ -135,18 +131,22 @@ fn pretty_key(code: Code) -> String {
     name
 }
 
-/// 现在该不该注册这个键。
-///
-/// 两个条件都要：**按住说话模式**、**会话还活着**。掉线之后按键没有意义，
-/// 留着注册只会让那个键在别的程序里也用不了。
-#[must_use]
-pub fn wanted(state: &AppState) -> bool {
-    state.voice_mode() == VoiceMode::Ptt && state.session_in_channel()
+#[derive(Clone)]
+pub(crate) struct Registration {
+    binding: KeyBinding,
+    input: Arc<PttInput>,
+    generation: u64,
 }
 
-/// 让「注册状态」追上「该不该注册」。幂等：状态一致时什么都不做。
-///
-/// **只能在非主线程上调**（见模块文档的坑 1）。
+fn registration(state: &AppState) -> Option<Registration> {
+    state
+        .ptt_registration
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// 让全局热键跟随当前会话和说话方式。只能在非主线程上调用。
 pub fn sync<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> Result<(), String> {
     let _guard = state
         .ptt_operation
@@ -155,42 +155,75 @@ pub fn sync<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> Result<(), Stri
     sync_locked(app, state)
 }
 
+/// 已持有 `ptt_operation` 时注销旧键，先使旧事件失效并关门。
+pub(crate) fn unregister_locked<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+) -> Result<(), String> {
+    if let Some(previous) = registration(state) {
+        previous.input.reset();
+        app.global_shortcut()
+            .unregister(previous.binding.shortcut())
+            .map_err(|error| {
+                format!(
+                    "注销全局按键「{}」失败：{error}",
+                    previous.binding.display()
+                )
+            })?;
+        *state
+            .ptt_registration
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+    Ok(())
+}
+
 /// 已持有 `ptt_operation` 的调用方用它完成换键。
 pub(crate) fn sync_locked<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> Result<(), String> {
-    let want = wanted(state);
-    if want == state.ptt_registered() {
+    let wanted = (state.voice_mode() == VoiceMode::Ptt)
+        .then(|| state.ptt_input())
+        .flatten();
+    let Some(input) = wanted else {
+        return unregister_locked(app, state);
+    };
+    if registration(state).is_some_and(|current| {
+        Arc::ptr_eq(&current.input, &input) && input.is_current(current.generation)
+    }) {
         return Ok(());
     }
+    unregister_locked(app, state)?;
     let binding = state.ptt_key();
-    let shortcuts = app.global_shortcut();
-    if want {
-        shortcuts.register(binding.shortcut()).map_err(|error| {
+    let generation = input.reset();
+    let callback_input = Arc::clone(&input);
+    app.global_shortcut()
+        .on_shortcut(binding.shortcut(), move |_, _, event| {
+            callback_input.set_held(generation, event.state == ShortcutState::Pressed);
+        })
+        .map_err(|error| {
             format!(
                 "注册全局按键「{}」失败：{error}。多半是被别的程序占了，换一个组合试试。",
                 binding.display()
             )
         })?;
-        state.set_ptt_registered(true);
-    } else {
-        // 注销失败不报错：进程退出时系统自己会收回，而且这时候报错也没人能处理。
-        let _ = shortcuts.unregister(binding.shortcut());
-        state.set_ptt_registered(false);
-    }
+    *state
+        .ptt_registration
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(Registration {
+        binding,
+        input,
+        generation,
+    });
     Ok(())
 }
 
-/// 热键回调。按下 / 松开各来一次。
-///
-/// 跑在主线程（按下）或插件的轮询线程（松开）上，所以这里只做一件事：
-/// 把状态推给会话。**不做注册类操作**（会死锁）。
-pub fn on_shortcut<R: Runtime>(app: &AppHandle<R>, event: ShortcutEvent) {
-    let held = event.state == ShortcutState::Pressed;
-    let state = app.state::<AppState>();
-    if state.send(Command::SetPtt(held)).is_ok() {
-        return;
+/// 测试与联调使用与系统热键相同的输入代次。
+pub(crate) fn set_held(state: &AppState, held: bool) -> Result<(), String> {
+    if let Some(current) = registration(state) {
+        current.input.set_held(current.generation, held);
+        Ok(())
+    } else {
+        Err("按键说话尚未注册".to_owned())
     }
-    // 换线程重算当前会话应否注册。期间可能已经接上新会话，不能直接注销全部键。
-    sync_after_session_change(app);
 }
 
 /// 从本地库读回上次设的键。读不到就用默认值 —— 一个存坏的键不该让程序起不来。
@@ -247,6 +280,7 @@ pub fn view(state: &AppState) -> PttView {
     PttView {
         key: binding.display().to_owned(),
         has_modifier: binding.has_modifier(),
-        registered: state.ptt_registered(),
+        registered: registration(state)
+            .is_some_and(|current| current.input.is_current(current.generation)),
     }
 }

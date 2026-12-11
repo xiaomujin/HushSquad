@@ -40,7 +40,7 @@ use transport::{EXPORTER_LEN, derive_voice_keys};
 pub use auth::{AuthMethod, AuthOutcome, Authenticator, UserAdmin, UserDb, UserEntry, UserRecord};
 pub use channel::{Channel, ChannelId, UserId};
 pub use channel_store::{ChannelRow, ChannelStore};
-pub use control::Action;
+pub use control::{Action, ControlCompletion, ControlJob, ControlStep};
 pub use events::{Event, KillReason, MAX_EVENTS};
 pub use metrics::{DropReason, Metrics};
 pub use session::{RateMeter, SenderId, Session, SessionId, SessionState};
@@ -101,12 +101,11 @@ impl Default for ServerConfig {
 /// 服务器。
 pub struct Server {
     config: ServerConfig,
-    authenticator: Box<dyn Authenticator>,
-    /// 账号管理（列账号、改权限）。与认证器分开：登录要快，管理可以慢、可以失败。
-    /// 没设的时候管理类请求一律回「这个服务器不支持管理操作」。
-    user_admin: Option<Box<dyn UserAdmin>>,
-    /// 频道树的持久化。没设的时候结构改动只存在内存里（测试与临时服务器用）。
-    channel_store: Option<Box<dyn ChannelStore>>,
+    authenticator: std::sync::Arc<dyn Authenticator>,
+    /// 账号管理（列账号、改权限）。与认证器分开。
+    user_admin: Option<std::sync::Arc<dyn UserAdmin>>,
+    /// 频道树的持久化。没设时结构改动只留在内存。
+    channel_store: Option<std::sync::Arc<dyn ChannelStore>>,
     sessions: BTreeMap<SessionId, Session>,
     by_addr: BTreeMap<SocketAddr, SessionId>,
     by_token: BTreeMap<[u8; VOICE_TOKEN_LEN], SessionId>,
@@ -150,7 +149,7 @@ impl Server {
     pub fn new(config: ServerConfig) -> Self {
         Self {
             unbound_rate: RateMeter::new(config.max_voice_pps),
-            authenticator: Box::new(UserDb::new()),
+            authenticator: std::sync::Arc::new(UserDb::new()),
             user_admin: None,
             channel_store: None,
             config,
@@ -203,7 +202,7 @@ impl Server {
 
     /// 换一个认证器（账号库、LDAP、测试桩都行）。
     pub fn set_authenticator(&mut self, authenticator: Box<dyn Authenticator>) {
-        self.authenticator = authenticator;
+        self.authenticator = authenticator.into();
     }
 
     /// 当前认证器。
@@ -214,7 +213,7 @@ impl Server {
 
     /// 装一个账号管理后端（列账号 / 改权限）。
     pub fn set_user_admin(&mut self, admin: Box<dyn UserAdmin>) {
-        self.user_admin = Some(admin);
+        self.user_admin = Some(admin.into());
     }
 
     /// 账号管理后端。
@@ -228,7 +227,7 @@ impl Server {
     /// 装完之后调用方要接着调 [`Server::restore_channels`]，否则库里那棵树不会进内存
     /// （「装存储」和「读存储」分开，是因为读会失败，而构造 `Server` 不该失败）。
     pub fn set_channel_store(&mut self, store: Box<dyn ChannelStore>) {
-        self.channel_store = Some(store);
+        self.channel_store = Some(store.into());
     }
 
     /// 频道树存储。
@@ -264,8 +263,11 @@ impl Server {
         let Some(store) = self.channel_store() else {
             return Ok(());
         };
-        let rows: Vec<ChannelRow> = self
-            .channels
+        store.save(&self.channel_rows())
+    }
+
+    fn channel_rows(&self) -> Vec<ChannelRow> {
+        self.channels
             .values()
             .map(|c| ChannelRow {
                 channel_id: c.id,
@@ -276,8 +278,7 @@ impl Server {
                 flags: c.flags,
                 description: c.description.clone(),
             })
-            .collect();
-        store.save(&rows)
+            .collect()
     }
 
     /// 某个频道的直接子频道，按 `position` 排序（相同则按 id）。
@@ -513,30 +514,41 @@ impl Server {
 
     /// 关闭并清理一个会话。
     pub fn close_session(&mut self, id: SessionId) {
-        if let Some(session) = self.sessions.remove(&id) {
-            if let Some(addr) = session.addr {
-                self.by_addr.remove(&addr);
-            }
-            self.by_token.remove(&session.voice_token);
-            if let Some(channel_id) = session.channel {
-                let epoch = self.bump_epoch();
-                if let Some(channel) = self.channels.get_mut(&channel_id) {
-                    channel.members.remove(&session.user_id);
-                    channel.epoch = epoch;
-                }
-            }
-            self.metrics.sessions_closed += 1;
-            self.emit(Event::SessionClosed { session: id });
-            if session.is_ready() {
-                self.close_actions
-                    .extend(self.session_departure_actions(session.user_id, session.channel));
-            }
-            self.close_actions.push(Action::Close {
-                session: id,
-                code: 0,
-                message: String::new(),
-            });
+        let actions = self.close_session_actions(id);
+        self.close_actions.extend(actions);
+    }
+
+    // 控制请求可以把关闭动作直接插入自己的回复序列。
+    fn close_session_actions(&mut self, id: SessionId) -> Vec<Action> {
+        let Some(session) = self.sessions.remove(&id) else {
+            return Vec::new();
+        };
+        if let Some(addr) = session.addr
+            && self.by_addr.get(&addr) == Some(&id)
+        {
+            self.by_addr.remove(&addr);
         }
+        self.by_token.remove(&session.voice_token);
+        if let Some(channel_id) = session.channel {
+            let epoch = self.bump_epoch();
+            if let Some(channel) = self.channels.get_mut(&channel_id) {
+                channel.members.remove(&session.user_id);
+                channel.epoch = epoch;
+            }
+        }
+        self.metrics.sessions_closed += 1;
+        self.emit(Event::SessionClosed { session: id });
+        let mut actions = if session.is_ready() {
+            self.session_departure_actions(session.user_id, session.channel)
+        } else {
+            Vec::new()
+        };
+        actions.push(Action::Close {
+            session: id,
+            code: 0,
+            message: String::new(),
+        });
+        actions
     }
 
     /// 取走关闭会话引发的控制面消息和关连接动作。
@@ -634,16 +646,16 @@ impl Server {
         let Some(channel) = self.channels.get(&channel_id) else {
             return Vec::new();
         };
-        channel
-            .members
-            .iter()
-            .filter(|user| **user != session.user_id)
-            .filter_map(|user| {
-                self.sessions
-                    .values()
-                    .find(|s| s.user_id == *user)
-                    .map(|s| s.id)
+        if !session.is_ready() || !channel.members.contains(&session.user_id) {
+            return Vec::new();
+        }
+        self.sessions_ready()
+            .filter(|peer| {
+                peer.user_id != session.user_id
+                    && peer.channel == Some(channel_id)
+                    && channel.members.contains(&peer.user_id)
             })
+            .map(|peer| peer.id)
             .collect()
     }
 }

@@ -293,7 +293,9 @@ impl Server {
             if old == from {
                 // 重复 Bind（丢包重传）：幂等处理，只回 BindAck。
             } else {
-                self.by_addr.remove(&old);
+                if self.by_addr.get(&old) == Some(&session_id) {
+                    self.by_addr.remove(&old);
+                }
                 self.metrics.rebinds += 1;
                 self.emit(crate::Event::VoiceRebound {
                     session: session_id,
@@ -308,7 +310,14 @@ impl Server {
                 addr: from,
             });
         }
-        self.by_addr.insert(from, session_id);
+        // 同一个 UDP 地址只能归一条会话，接管时一并清理旧会话的反向索引。
+        if let Some(displaced) = self.by_addr.insert(from, session_id)
+            && displaced != session_id
+            && let Some(session) = self.sessions.get_mut(&displaced)
+            && session.addr == Some(from)
+        {
+            session.addr = None;
+        }
         if let Some(session) = self.sessions.get_mut(&session_id) {
             session.addr = Some(from);
         }

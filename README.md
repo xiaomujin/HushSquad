@@ -29,6 +29,7 @@
 | [`docs/协议草案-v0.1.md`](docs/协议草案-v0.1.md) | 控制面 + 语音面协议、密钥派生、语音包字节布局、错误码 |
 | [`docs/proto/hushsquad-control-v1.proto`](docs/proto/hushsquad-control-v1.proto) | 控制面 protobuf 定义 |
 | [`docs/执行方案与步骤-v0.1.md`](docs/执行方案与步骤-v0.1.md) | P0–P5 逐步执行计划、闸门数字、失败对策、勾选清单 |
+| [修复计划](docs/修复计划.md) | 全项目代码审查的优先级、实施记录与回归验收条件 |
 
 ## 阅读顺序
 

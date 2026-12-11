@@ -70,6 +70,97 @@ fn handshake_returns_server_hello_then_auth_result_then_channel_sync() {
 }
 
 #[test]
+fn a_new_login_replaces_the_previous_session_before_sync() {
+    let mut s = server();
+    let room = s.add_channel(0, "大厅");
+    let previous = join(&mut s, "alice", "alice-pw", 1);
+    let peer = join(&mut s, "bob", "bob-pw", 2);
+    join_channel(&mut s, previous.id, room);
+    join_channel(&mut s, peer.id, room);
+    let old_epoch = epoch_of(&s, room);
+
+    let replacement = s.open_session("", [3; 16], NOW).unwrap();
+    assert!(s.install_keys(replacement, &[3; 64]));
+    send_control(
+        &mut s,
+        replacement,
+        Kind::ClientHello(pb::ClientHello::default()),
+        1,
+    );
+    let actions = send_control(
+        &mut s,
+        replacement,
+        Kind::Auth(pb::Auth {
+            method: Some(pb::auth::Method::Password(pb::PasswordAuth {
+                username: "alice".to_owned(),
+                password: "alice-pw".to_owned(),
+            })),
+            ..Default::default()
+        }),
+        2,
+    );
+    let order: Vec<_> = actions
+        .iter()
+        .map(|action| match action {
+            Action::Send { to, msg } => (*to, msg.kind_name()),
+            Action::Close { session, .. } => (*session, "close"),
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (previous.id, "error"),
+            (peer.id, "user_left"),
+            (peer.id, "channel_updated"),
+            (previous.id, "close"),
+            (replacement, "auth_result"),
+            (replacement, "channel_sync"),
+        ]
+    );
+    let Action::Send { msg, .. } = &actions[0] else {
+        unreachable!()
+    };
+    assert_eq!(msg.request_id, 0);
+    assert!(matches!(
+        &msg.kind,
+        Some(Kind::Error(error)) if error.fatal && error.code == pb::ErrorCode::Conflict as u32
+    ));
+    let Action::Send { msg, .. } = actions.last().unwrap() else {
+        unreachable!()
+    };
+    let Some(Kind::ChannelSync(sync)) = &msg.kind else {
+        unreachable!()
+    };
+    let alice = sync
+        .users
+        .iter()
+        .filter(|user| user.user_id == 1)
+        .collect::<Vec<_>>();
+    assert_eq!(alice.len(), 1);
+    assert_eq!(
+        alice[0].sender_id,
+        s.session(replacement).unwrap().sender_id
+    );
+    assert_ne!(alice[0].sender_id, previous.sender_id);
+    assert_eq!(alice[0].channel_id, 0);
+
+    assert!(s.session(previous.id).is_none());
+    assert_eq!(s.session_by_addr(&previous.addr), None);
+    assert_eq!(s.session_count(), 2);
+    assert!(!s.channel(room).unwrap().members.contains(&1));
+    assert_ne!(epoch_of(&s, room), old_epoch);
+
+    join_channel(&mut s, replacement, room);
+    let new_epoch = epoch_of(&s, room);
+    // 原 TLS 任务到这时才收尾，不应撤销新会话重新加入的成员记录。
+    s.close_session(previous.id);
+    assert!(s.take_close_actions().is_empty());
+    assert_eq!(s.metrics().sessions_closed, 1);
+    assert_eq!(epoch_of(&s, room), new_epoch);
+    assert_eq!(s.channel_peers(peer.id), vec![replacement]);
+}
+
+#[test]
 fn identity_comes_from_the_user_table_not_the_connection_order() {
     // bob 在用户表里是 id 2，但这里让他**先**连上来。若拿会话序号当身份，
     // 他会变成 user 1 —— 成员表里「名字与 id 对不上」，而客户端是按
@@ -491,8 +582,11 @@ fn a_member_cannot_kick_anyone_and_the_error_echoes_the_request_id() {
 #[test]
 fn a_moderator_can_kick_a_member_and_the_target_gets_a_fatal_error() {
     let (mut s, _db) = roles();
-    let bob = connect(&mut s, "bob", "bob-pw", 2);
-    let carol = connect(&mut s, "carol", "carol-pw", 3);
+    let room = s.add_channel(0, "大厅");
+    let bob = join(&mut s, "bob", "bob-pw", 2);
+    let carol = join(&mut s, "carol", "carol-pw", 3);
+    join_channel(&mut s, bob.id, room);
+    join_channel(&mut s, carol.id, room);
 
     let actions = send_control(
         &mut s,
@@ -519,6 +613,10 @@ fn a_moderator_can_kick_a_member_and_the_target_gets_a_fatal_error() {
     assert!(error.fatal, "踢人必须是 fatal");
     assert!(error.message.contains("太吵了"), "原因要传给被踢的人");
     assert_eq!(s.metrics().kicks, 1);
+    assert!(s.session(carol.id).is_none());
+    assert_eq!(s.session_by_addr(&carol.addr), None);
+    assert!(!s.channel(room).unwrap().members.contains(&3));
+    assert!(s.channel_peers(bob.id).is_empty());
     // 日志里**不**记原因：原因可能带着别人的隐私。
     let events = s.drain_events();
     assert!(
@@ -632,6 +730,45 @@ fn the_owner_bit_moves_atomically() {
         server_core::perms::ADMIN_ROLE,
         "旧服主的会话要降成管理员"
     );
+}
+
+#[test]
+fn a_failed_permission_commit_leaves_online_roles_intact() {
+    use server_core::auth::{AuthError, UserAdmin, UserEntry};
+    use server_core::perms;
+
+    #[derive(Debug)]
+    struct FailingAdmin(common::MemAdmin);
+
+    impl UserAdmin for FailingAdmin {
+        fn list_users(&self) -> Result<Vec<UserEntry>, AuthError> {
+            self.0.list_users()
+        }
+
+        fn set_perms_batch(&self, _: &[(u32, u64)], _: &[(u32, u64)]) -> Result<(), AuthError> {
+            Err(AuthError::Internal)
+        }
+    }
+
+    let (mut server, db) = roles();
+    let alice = connect(&mut server, "alice", "alice-pw", 1);
+    let carol = connect(&mut server, "carol", "carol-pw", 3);
+    server.set_user_admin(Box::new(FailingAdmin(db.clone())));
+    let actions = send_control(
+        &mut server,
+        alice.id,
+        Kind::SetUserPerms(pb::SetUserPerms {
+            user_id: 3,
+            perms: perms::OWNER_ROLE,
+        }),
+        41,
+    );
+    assert_eq!(errors(&actions)[0].1.code, pb::ErrorCode::Internal as u32);
+    assert_eq!(actions.len(), 1, "失败时只给发起者回报错");
+    assert_eq!(server.session(alice.id).unwrap().perms, perms::OWNER_ROLE);
+    assert_eq!(server.session(carol.id).unwrap().perms, perms::MEMBER);
+    assert_eq!(db.perms_of(1), perms::OWNER_ROLE);
+    assert_eq!(db.perms_of(3), perms::MEMBER);
 }
 
 #[test]

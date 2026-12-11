@@ -163,6 +163,7 @@ impl TxGate {
             self.open = false;
             self.above = 0;
             self.below = 0;
+            self.ptt = false;
         }
     }
 
@@ -397,6 +398,21 @@ mod tests {
         gate.set_mode(VoiceMode::Vad);
         assert!(!gate.is_open(), "换模式要先把门关上");
         assert!(!step(&mut gate, -90.0, 0.0));
+    }
+
+    #[test]
+    fn returning_to_ptt_requires_a_new_press() {
+        let mut gate = TxGate::new(GateConfig {
+            mode: VoiceMode::Ptt,
+            ..GateConfig::default()
+        });
+        gate.set_ptt(true);
+        assert!(step(&mut gate, -20.0, 1.0));
+        gate.set_mode(VoiceMode::Vad);
+        gate.set_mode(VoiceMode::Ptt);
+        assert!(!step(&mut gate, -20.0, 1.0));
+        gate.set_ptt(true);
+        assert!(step(&mut gate, -20.0, 1.0));
     }
 
     #[test]

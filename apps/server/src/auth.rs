@@ -203,14 +203,23 @@ impl UserAdmin for SqliteAuth {
             .collect())
     }
 
-    fn set_perms(&self, user_id: u32, perms: u64) -> Result<(), AuthError> {
-        let changed = self
-            .with_store(|store| store.set_perms(i64::from(user_id), perms))
-            .map_err(|_| AuthError::Internal)?;
-        if changed {
-            Ok(())
-        } else {
-            Err(AuthError::UnknownUser)
+    fn set_perms_batch(
+        &self,
+        expected: &[(u32, u64)],
+        changes: &[(u32, u64)],
+    ) -> Result<(), AuthError> {
+        let to_store_ids = |entries: &[(u32, u64)]| {
+            entries
+                .iter()
+                .map(|&(id, perms)| (i64::from(id), perms))
+                .collect::<Vec<_>>()
+        };
+        let expected = to_store_ids(expected);
+        let changes = to_store_ids(changes);
+        match self.with_store(|store| store.set_perms_batch(&expected, &changes)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(AuthError::Conflict),
+            Err(_) => Err(AuthError::Internal),
         }
     }
 }
@@ -291,8 +300,12 @@ impl UserAdmin for SharedAuth {
         self.0.list_users()
     }
 
-    fn set_perms(&self, user_id: u32, perms: u64) -> Result<(), AuthError> {
-        self.0.set_perms(user_id, perms)
+    fn set_perms_batch(
+        &self,
+        expected: &[(u32, u64)],
+        changes: &[(u32, u64)],
+    ) -> Result<(), AuthError> {
+        self.0.set_perms_batch(expected, changes)
     }
 }
 
@@ -317,6 +330,23 @@ mod tests {
             store.add_user("alice", &hash, 1).expect("建号");
         });
         auth
+    }
+
+    #[test]
+    fn a_stale_permission_update_returns_a_conflict() {
+        let auth = SharedAuth::new(SqliteAuth::in_memory(true).unwrap());
+        let alice = auth
+            .inner()
+            .with_store(|store| store.add_user("alice", "h", 1))
+            .unwrap();
+        let alice = u32::try_from(alice).unwrap();
+        auth.set_perms_batch(&[(alice, 1)], &[(alice, 255)])
+            .unwrap();
+        assert_eq!(
+            auth.set_perms_batch(&[(alice, 1)], &[(alice, 511)]),
+            Err(AuthError::Conflict),
+        );
+        assert_eq!(auth.list_users().unwrap()[0].perms, 255);
     }
 
     #[test]

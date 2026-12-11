@@ -9,7 +9,7 @@ use protocol::control::proto as pb;
 use protocol::control::proto::control_message::Kind;
 use protocol::{ControlMessage, PROTOCOL_VERSION, caps};
 
-use crate::auth::AuthMethod;
+use crate::auth::{AuthError, AuthMethod, AuthOutcome, UserEntry};
 use crate::channel::{Channel, ChannelId, FLAG_CONTAINER, UserId};
 use crate::perms;
 use crate::session::{SessionId, SessionState};
@@ -107,23 +107,82 @@ fn clean_channel_name(raw: &str) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
+/// 一次控制处理的动作和可选的阻塞工作。调用方须按顺序完成该请求的全部步骤。
+#[derive(Default)]
+pub struct ControlStep {
+    /// 现在就能发送的动作，须在释放状态锁前入队。
+    pub actions: Vec<Action>,
+    /// 可以在状态锁之外执行的工作。
+    pub job: Option<ControlJob>,
+}
+
+impl From<Vec<Action>> for ControlStep {
+    fn from(actions: Vec<Action>) -> Self {
+        Self { actions, job: None }
+    }
+}
+
+/// 一个独立的认证或存储操作。
+pub struct ControlJob(Box<dyn FnOnce() -> CompletedWork + Send>);
+
+impl ControlJob {
+    fn new(work: impl FnOnce() -> CompletedWork + Send + 'static) -> Self {
+        Self(Box::new(work))
+    }
+
+    /// 执行同步认证或存储。异步外壳应使用阻塞执行器。
+    pub fn run(self) -> ControlCompletion {
+        ControlCompletion((self.0)())
+    }
+}
+
+/// 阻塞工作返回的数据，由 `Server::finish_control` 消费。
+pub struct ControlCompletion(CompletedWork);
+
+enum CompletedWork {
+    Auth(SessionId, u64, Result<AuthOutcome, AuthError>),
+    ListUsers(SessionId, u64, Result<Vec<UserEntry>, AuthError>),
+    CheckPerms(
+        SessionId,
+        u64,
+        pb::SetUserPerms,
+        Result<Vec<UserEntry>, AuthError>,
+    ),
+    CommitPerms(SessionId, u64, Vec<(UserId, u64)>, Result<(), AuthError>),
+    SaveChannels(SessionId, u64, Result<(), String>),
+}
+
 impl Server {
-    /// 处理一条控制面消息。
-    ///
-    /// 返回的 {@Action@} 由传输层按顺序执行；`Close` 之后这个会话不会再产生动作。
+    /// 同步处理一条控制消息，用于独占核心的调用方。
     pub fn handle_control(
         &mut self,
         session_id: SessionId,
         msg: ControlMessage,
         now_ms: u64,
     ) -> Vec<Action> {
+        let mut step = self.prepare_control(session_id, msg, now_ms);
+        let mut actions = step.actions;
+        while let Some(job) = step.job {
+            step = self.finish_control(job.run());
+            actions.extend(step.actions);
+        }
+        actions
+    }
+
+    /// 验证请求并执行不需要阻塞的步骤。
+    pub fn prepare_control(
+        &mut self,
+        session_id: SessionId,
+        msg: ControlMessage,
+        now_ms: u64,
+    ) -> ControlStep {
         self.metrics_mut().control_msgs += 1;
 
         let Some(session) = self.session(session_id) else {
-            return Vec::new();
+            return ControlStep::default();
         };
         if session.state == SessionState::Closed {
-            return Vec::new();
+            return ControlStep::default();
         }
         // 活着的证据：这条会话刚刚发了东西。回收靠它（`Server::sweep_idle`）。
         if let Some(session) = self.session_mut(session_id) {
@@ -139,27 +198,39 @@ impl Server {
             return vec![Action::send(
                 session_id,
                 error_reply(msg.request_id, pb::ErrorCode::RateLimited, "控制消息超速"),
-            )];
+            )]
+            .into();
         }
 
         let request_id = msg.request_id;
-        match msg.kind {
+        let mut job = None;
+        let actions = match msg.kind {
             Some(Kind::ClientHello(hello)) => {
                 self.on_client_hello(session_id, request_id, hello, now_ms)
             }
-            Some(Kind::Auth(auth)) => self.on_auth(session_id, request_id, auth),
+            Some(Kind::Auth(auth)) => return self.prepare_auth(session_id, request_id, auth),
             Some(Kind::JoinChannel(join)) => self.on_join_channel(session_id, request_id, join),
             Some(Kind::LeaveChannel(_)) => self.on_leave_channel(session_id),
             Some(Kind::SetSelfState(state)) => self.on_set_self_state(session_id, state),
             Some(Kind::MoveUser(req)) => self.on_move_user(session_id, request_id, req),
             Some(Kind::SetUserState(req)) => self.on_set_user_state(session_id, request_id, req),
             Some(Kind::KickUser(req)) => self.on_kick_user(session_id, request_id, req),
-            Some(Kind::ListUsers(_)) => self.on_list_users(session_id, request_id),
-            Some(Kind::SetUserPerms(req)) => self.on_set_user_perms(session_id, request_id, req),
-            Some(Kind::CreateChannel(req)) => self.on_create_channel(session_id, request_id, req),
-            Some(Kind::UpdateChannel(req)) => self.on_update_channel(session_id, request_id, req),
-            Some(Kind::MoveChannel(req)) => self.on_move_channel(session_id, request_id, req),
-            Some(Kind::DeleteChannel(req)) => self.on_delete_channel(session_id, request_id, req),
+            Some(Kind::ListUsers(_)) => return self.prepare_users(session_id, request_id, None),
+            Some(Kind::SetUserPerms(req)) => {
+                return self.prepare_users(session_id, request_id, Some(req));
+            }
+            Some(Kind::CreateChannel(req)) => {
+                self.on_create_channel(session_id, request_id, req, &mut job)
+            }
+            Some(Kind::UpdateChannel(req)) => {
+                self.on_update_channel(session_id, request_id, req, &mut job)
+            }
+            Some(Kind::MoveChannel(req)) => {
+                self.on_move_channel(session_id, request_id, req, &mut job)
+            }
+            Some(Kind::DeleteChannel(req)) => {
+                self.on_delete_channel(session_id, request_id, req, &mut job)
+            }
             Some(Kind::Ping(ping)) => vec![Action::send(
                 session_id,
                 envelope(request_id, Kind::Pong(pb::Pong { ts_us: ping.ts_us })),
@@ -180,6 +251,41 @@ impl Server {
                 // 未知 / 未实现的 oneof 分支：忽略并计数（协议草案 §9）。
                 self.metrics_mut().control_ignored += 1;
                 Vec::new()
+            }
+        };
+        ControlStep { actions, job }
+    }
+
+    /// 在服务器状态锁内接收结果。会话或权限失效时不应用迟到的查询和认证结果。
+    pub fn finish_control(&mut self, completion: ControlCompletion) -> ControlStep {
+        match completion.0 {
+            CompletedWork::Auth(id, request, result) => {
+                self.finish_auth(id, request, result).into()
+            }
+            CompletedWork::ListUsers(id, request, result) => {
+                self.finish_list_users(id, request, result).into()
+            }
+            CompletedWork::CheckPerms(id, request, change, result) => {
+                self.prepare_perms_commit(id, request, change, result)
+            }
+            CompletedWork::CommitPerms(id, request, changes, result) => self
+                .finish_perms_commit(id, request, changes, result)
+                .into(),
+            CompletedWork::SaveChannels(id, request, result) => {
+                if self.session(id).is_some()
+                    && let Err(error) = result
+                {
+                    return vec![Action::send(
+                        id,
+                        error_reply(
+                            request,
+                            pb::ErrorCode::Internal,
+                            &format!("频道改动已生效，但没能写进磁盘（重启会丢）：{error}"),
+                        ),
+                    )]
+                    .into();
+                }
+                ControlStep::default()
             }
         }
     }
@@ -262,62 +368,90 @@ impl Server {
         )]
     }
 
-    fn on_auth(&mut self, session_id: SessionId, request_id: u64, auth: pb::Auth) -> Vec<Action> {
-        let Some(session) = self.session(session_id) else {
-            return Vec::new();
-        };
-        if session.state != SessionState::AwaitAuth {
+    fn prepare_auth(
+        &mut self,
+        session_id: SessionId,
+        request_id: u64,
+        auth: pb::Auth,
+    ) -> ControlStep {
+        if !self
+            .session(session_id)
+            .is_some_and(|s| s.state == SessionState::AwaitAuth)
+        {
             self.metrics_mut().control_ignored += 1;
-            return Vec::new();
+            return ControlStep::default();
         }
 
-        // 先把消息本体绑到局部变量上，`method` 借的是它的字段；
-        // 直接 match `auth.method` 会让被借的值在 match 臂结束时就被丢掉。
-        let method_msg = auth.method;
-        let method = match &method_msg {
-            Some(pb::auth::Method::Password(p)) => AuthMethod::Password {
-                username: &p.username,
-                password: &p.password,
-            },
-            // 用户名为空 = 只要一个「凭设备号进来」的身份，服务器没见过这个设备就建一个
-            // 匿名账号（协议草案 §12.13）。这条路上没有账号可以「冒名」，所以不需要用户名。
-            Some(pb::auth::Method::DeviceToken(t)) if t.username.is_empty() => {
-                AuthMethod::Anonymous {
-                    token: &t.device_token,
-                }
-            }
-            Some(pb::auth::Method::DeviceToken(t)) => AuthMethod::DeviceToken {
-                username: &t.username,
-                token: &t.device_token,
-            },
-            None => {
-                self.metrics_mut().auth_failures += 1;
-                return vec![
-                    Action::send(
-                        session_id,
-                        envelope(
-                            request_id,
-                            Kind::AuthResult(pb::AuthResult {
-                                ok: false,
-                                error_code: pb::ErrorCode::AuthFailed as u32,
-                                message: "缺少认证方式".to_owned(),
-                                ..Default::default()
-                            }),
-                        ),
+        let Some(method) = auth.method else {
+            self.metrics_mut().auth_failures += 1;
+            return vec![
+                Action::send(
+                    session_id,
+                    envelope(
+                        request_id,
+                        Kind::AuthResult(pb::AuthResult {
+                            ok: false,
+                            error_code: pb::ErrorCode::AuthFailed as u32,
+                            message: "缺少认证方式".to_owned(),
+                            ..Default::default()
+                        }),
                     ),
-                    Action::Close {
-                        session: session_id,
-                        code: pb::ErrorCode::AuthFailed as u32,
-                        message: "缺少认证方式".to_owned(),
-                    },
-                ];
-            }
+                ),
+                Action::Close {
+                    session: session_id,
+                    code: pb::ErrorCode::AuthFailed as u32,
+                    message: "缺少认证方式".to_owned(),
+                },
+            ]
+            .into();
         };
+        let authenticator = self.authenticator.clone();
+        ControlStep {
+            actions: Vec::new(),
+            job: Some(ControlJob::new(move || {
+                let method = match &method {
+                    pb::auth::Method::Password(p) => AuthMethod::Password {
+                        username: &p.username,
+                        password: &p.password,
+                    },
+                    pb::auth::Method::DeviceToken(t) if t.username.is_empty() => {
+                        AuthMethod::Anonymous {
+                            token: &t.device_token,
+                        }
+                    }
+                    pb::auth::Method::DeviceToken(t) => AuthMethod::DeviceToken {
+                        username: &t.username,
+                        token: &t.device_token,
+                    },
+                };
+                CompletedWork::Auth(session_id, request_id, authenticator.authenticate(method))
+            })),
+        }
+    }
 
-        // 借用检查：认证器要 &self，而我们在 &mut self 里。先把需要的东西拿出来。
-        let result = self.authenticator().authenticate(method);
+    fn finish_auth(
+        &mut self,
+        session_id: SessionId,
+        request_id: u64,
+        result: Result<AuthOutcome, AuthError>,
+    ) -> Vec<Action> {
+        if !self
+            .session(session_id)
+            .is_some_and(|s| s.state == SessionState::AwaitAuth)
+        {
+            return Vec::new();
+        }
         match result {
             Ok(outcome) => {
+                let mut actions = Vec::new();
+                // 成员表按账号索引。新会话就绪前撤销旧会话，并先通知旧频道的成员。
+                if let Some(previous) = self.session_of_user(outcome.user_id) {
+                    actions.push(Action::send(
+                        previous,
+                        error_msg(pb::ErrorCode::Conflict, "同一账号已在另一条连接登录", true),
+                    ));
+                    actions.extend(self.close_session_actions(previous));
+                }
                 self.emit(crate::Event::AuthOk {
                     session: session_id,
                     user_id: outcome.user_id,
@@ -332,7 +466,7 @@ impl Server {
                     s.name = outcome.name;
                     s.perms = outcome.perms;
                 }
-                let mut actions = vec![Action::send(
+                actions.push(Action::send(
                     session_id,
                     envelope(
                         request_id,
@@ -342,11 +476,11 @@ impl Server {
                             perms: outcome.perms,
                             // 首次密码登录时下发，客户端存下来下次免密；
                             // 设备号登录时它本来就是客户端给的，不必再回。
-                            device_token: outcome.device_token.clone(),
+                            device_token: outcome.device_token,
                             ..Default::default()
                         }),
                     ),
-                )];
+                ));
                 actions.push(Action::send(session_id, self.channel_sync_msg()));
                 actions
             }
@@ -356,13 +490,14 @@ impl Server {
                 self.emit(crate::Event::AuthFailed {
                     session: session_id,
                     reason: match err {
-                        crate::auth::AuthError::UnknownUser => "unknown_user",
-                        crate::auth::AuthError::BadPassword => "bad_password",
-                        crate::auth::AuthError::BadToken => "bad_token",
-                        crate::auth::AuthError::Unsupported => "unsupported",
-                        crate::auth::AuthError::Internal => "internal",
-                        crate::auth::AuthError::AnonymousDisabled => "anonymous_disabled",
-                        crate::auth::AuthError::TooManyAnonymous => "too_many_anonymous",
+                        AuthError::UnknownUser => "unknown_user",
+                        AuthError::BadPassword => "bad_password",
+                        AuthError::BadToken => "bad_token",
+                        AuthError::Unsupported => "unsupported",
+                        AuthError::Internal => "internal",
+                        AuthError::AnonymousDisabled => "anonymous_disabled",
+                        AuthError::TooManyAnonymous => "too_many_anonymous",
+                        AuthError::Conflict => "conflict",
                     },
                 });
                 vec![
@@ -844,32 +979,35 @@ impl Server {
             reason: crate::KillReason::Kicked,
         });
         self.metrics_mut().kicks += 1;
-        vec![
-            Action::send(
-                target,
-                envelope(
-                    request_id,
-                    Kind::Error(pb::Error {
-                        code: pb::ErrorCode::Kicked as u32,
-                        message: reason.clone(),
-                        fatal: true,
-                    }),
-                ),
+        let mut actions = vec![Action::send(
+            target,
+            envelope(
+                request_id,
+                Kind::Error(pb::Error {
+                    code: pb::ErrorCode::Kicked as u32,
+                    message: reason,
+                    fatal: true,
+                }),
             ),
-            Action::Close {
-                session: target,
-                code: pb::ErrorCode::Kicked as u32,
-                message: reason,
-            },
-        ]
+        )];
+        let mut departure = self.close_session_actions(target);
+        if let Some(Action::Close { code, .. }) = departure.last_mut() {
+            *code = pb::ErrorCode::Kicked as u32;
+        }
+        actions.extend(departure);
+        actions
     }
 
-    /// 账号列表（含离线的）。需要 `ADMIN`。
-    fn on_list_users(&mut self, session_id: SessionId, request_id: u64) -> Vec<Action> {
+    fn prepare_users(
+        &mut self,
+        session_id: SessionId,
+        request_id: u64,
+        change: Option<pb::SetUserPerms>,
+    ) -> ControlStep {
         if let Some(actions) = self.require(session_id, request_id, perms::ADMIN) {
-            return actions;
+            return actions.into();
         }
-        let Some(admin) = self.user_admin() else {
+        let Some(admin) = self.user_admin.clone() else {
             return vec![Action::send(
                 session_id,
                 error_reply(
@@ -877,9 +1015,36 @@ impl Server {
                     pb::ErrorCode::Internal,
                     "这个服务器没有接账号管理",
                 ),
-            )];
+            )]
+            .into();
         };
-        let entries = match admin.list_users() {
+        ControlStep {
+            actions: Vec::new(),
+            job: Some(ControlJob::new(move || {
+                let result = admin.list_users();
+                match change {
+                    Some(change) => {
+                        CompletedWork::CheckPerms(session_id, request_id, change, result)
+                    }
+                    None => CompletedWork::ListUsers(session_id, request_id, result),
+                }
+            })),
+        }
+    }
+
+    fn finish_list_users(
+        &mut self,
+        session_id: SessionId,
+        request_id: u64,
+        result: Result<Vec<UserEntry>, AuthError>,
+    ) -> Vec<Action> {
+        if self.session(session_id).is_none() {
+            return Vec::new();
+        }
+        if let Some(actions) = self.require(session_id, request_id, perms::ADMIN) {
+            return actions;
+        }
+        let entries = match result {
             Ok(entries) => entries,
             Err(error) => {
                 return vec![Action::send(
@@ -905,45 +1070,42 @@ impl Server {
         )]
     }
 
-    /// 改某个账号的权限位。需要 `ADMIN`，且授予的位必须是自己的子集。
-    fn on_set_user_perms(
+    fn prepare_perms_commit(
         &mut self,
         session_id: SessionId,
         request_id: u64,
         req: pb::SetUserPerms,
-    ) -> Vec<Action> {
+        result: Result<Vec<UserEntry>, AuthError>,
+    ) -> ControlStep {
+        let Some(session) = self.session(session_id) else {
+            return ControlStep::default();
+        };
+        let (actor_id, actor_perms) = (session.user_id, session.perms);
         if let Some(actions) = self.require(session_id, request_id, perms::ADMIN) {
-            return actions;
+            return actions.into();
         }
-        let actor_perms = self.session(session_id).map_or(0, |s| s.perms);
-        // 1. 防提权：授予的位必须是自己的子集（给自己加位也走这条）。
-        if !perms::can_grant(actor_perms, req.perms) {
+        let (Some(admin), Ok(users)) = (self.user_admin.clone(), result) else {
+            return vec![Action::send(
+                session_id,
+                error_reply(request_id, pb::ErrorCode::Internal, "读账号库失败"),
+            )]
+            .into();
+        };
+        let current = users.iter().find(|entry| entry.user_id == actor_id);
+        if !perms::can_grant(actor_perms, req.perms)
+            || !current.is_some_and(|entry| entry.perms == actor_perms)
+        {
             self.metrics_mut().permission_denied += 1;
             return vec![Action::send(
                 session_id,
                 error_reply(
                     request_id,
                     pb::ErrorCode::PermissionDenied,
-                    "不能授予自己没有的权限（服主位只能由服主转移）",
+                    "不能授予自己没有的权限，或本会话的权限已失效",
                 ),
-            )];
+            )]
+            .into();
         }
-        let Some(admin) = self.user_admin() else {
-            return vec![Action::send(
-                session_id,
-                error_reply(
-                    request_id,
-                    pb::ErrorCode::Internal,
-                    "这个服务器没有接账号管理",
-                ),
-            )];
-        };
-        let Ok(mut users) = admin.list_users() else {
-            return vec![Action::send(
-                session_id,
-                error_reply(request_id, pb::ErrorCode::Internal, "读账号库失败"),
-            )];
-        };
         let Some(target) = users
             .iter()
             .find(|entry| entry.user_id == req.user_id)
@@ -952,7 +1114,8 @@ impl Server {
             return vec![Action::send(
                 session_id,
                 error_reply(request_id, pb::ErrorCode::InvalidArgument, "没有这个账号"),
-            )];
+            )]
+            .into();
         };
         // 2. 不能改权限比自己高的人（降级同僚要走自己的权限范围）。
         if !perms::can_act_on(actor_perms, target.perms) {
@@ -964,7 +1127,8 @@ impl Server {
                     pb::ErrorCode::PermissionDenied,
                     "不能改权限比你高的人",
                 ),
-            )];
+            )]
+            .into();
         }
 
         // 3. 服主位：要么原子转移，要么拒绝。
@@ -986,56 +1150,76 @@ impl Server {
                     pb::ErrorCode::Conflict,
                     "服务器必须有一个服主；要换人请把服主位直接给新的人",
                 ),
-            )];
+            )]
+            .into();
         }
         changes.push((req.user_id, req.perms));
 
-        // 4. 不能把最后一个管理员改掉（服主算管理员，所以正常情况下这条不会触发，
-        //    但「把唯一的管理员降成成员」必须被挡住，否则服务器就没人能管了）。
-        for (user_id, new_perms) in &changes {
-            if let Some(entry) = users.iter_mut().find(|entry| entry.user_id == *user_id) {
-                entry.perms = *new_perms;
-            }
-        }
-        if !users
-            .iter()
-            .any(|entry| perms::has(entry.perms, perms::ADMIN))
-        {
+        // 检查事务提交后仍存在管理员。
+        let admin_left = users.iter().any(|entry| {
+            let perms = changes
+                .iter()
+                .find(|(user, _)| *user == entry.user_id)
+                .map_or(entry.perms, |(_, perms)| *perms);
+            perms::has(perms, perms::ADMIN)
+        });
+        if !admin_left {
             return vec![Action::send(
                 session_id,
                 error_reply(
                     request_id,
                     pb::ErrorCode::Conflict,
-                    "不能把最后一个管理员降级（服务器会没人能管）",
+                    "不能把最后一个管理员降级（服务器会没人能管了）",
                 ),
+            )]
+            .into();
+        }
+        let expected: Vec<_> = users
+            .iter()
+            .map(|entry| (entry.user_id, entry.perms))
+            .collect();
+        ControlStep {
+            actions: Vec::new(),
+            job: Some(ControlJob::new(move || {
+                let result = admin.set_perms_batch(&expected, &changes);
+                CompletedWork::CommitPerms(session_id, request_id, changes, result)
+            })),
+        }
+    }
+
+    fn finish_perms_commit(
+        &mut self,
+        session_id: SessionId,
+        request_id: u64,
+        changes: Vec<(UserId, u64)>,
+        result: Result<(), AuthError>,
+    ) -> Vec<Action> {
+        if let Err(error) = result {
+            if self.session(session_id).is_none() {
+                return Vec::new();
+            }
+            let code = if error == AuthError::Conflict {
+                pb::ErrorCode::Conflict
+            } else {
+                pb::ErrorCode::Internal
+            };
+            return vec![Action::send(
+                session_id,
+                error_reply(request_id, code, &error.to_string()),
             )];
         }
-
-        // 5. 落库 + 更新在线会话 + 通知。
-        for (user_id, new_perms) in &changes {
-            if let Err(error) = admin.set_perms(*user_id, *new_perms) {
-                return vec![Action::send(
-                    session_id,
-                    error_reply(request_id, pb::ErrorCode::Internal, &error.to_string()),
-                )];
+        // 事务已经提交，即使请求者此时断线，也要把结果应用到仍在线的会话。
+        for session in self.sessions.values_mut().filter(|s| s.is_ready()) {
+            if let Some((_, perms)) = changes.iter().find(|(id, _)| *id == session.user_id) {
+                session.perms = *perms;
             }
         }
+        let admins = self.admin_sessions();
         let mut actions = Vec::new();
         for (user_id, new_perms) in &changes {
-            for target_session in self
-                .sessions_ready()
-                .map(|s| (s.id, s.user_id))
-                .collect::<Vec<_>>()
-            {
-                if target_session.1 == *user_id
-                    && let Some(session) = self.session_mut(target_session.0)
-                {
-                    session.perms = *new_perms;
-                }
-            }
             self.emit(crate::Event::PermsChanged { user_id: *user_id });
-            // 只发给本人和所有管理员（v1 不广播别人的权限）。
-            let mut recipients = self.admin_sessions();
+            // 只发给本人和事务完成后的管理员。
+            let mut recipients = admins.clone();
             recipients.extend(
                 self.sessions_ready()
                     .filter(|s| s.user_id == *user_id)
@@ -1071,17 +1255,17 @@ impl Server {
             .collect()
     }
 
-    /// 结构改动之后的收尾：计数、记事件、落盘。
-    ///
-    /// 返回 `Some(提示)` 表示**改动已经在内存里生效，但没能写进磁盘**。这种情况下
-    /// 服务器照常广播（别的客户端看到的应该是最新的树），同时给发起者一条明确的提示 ——
-    /// 而不是假装成功，让「重启之后改动没了」变成一个无法解释的现象。
-    fn note_channel_change(&mut self, channel: ChannelId, action: &'static str) -> Option<String> {
+    fn note_channel_change(&mut self, channel: ChannelId, action: &'static str) {
         self.metrics_mut().channel_changes += 1;
         self.emit(crate::Event::ChannelChanged { channel, action });
-        self.persist_channels()
-            .err()
-            .map(|error| format!("频道改动已生效，但没能写进磁盘（重启会丢）：{error}"))
+    }
+
+    fn channel_save(&self, session_id: SessionId, request_id: u64) -> Option<ControlJob> {
+        let store = self.channel_store.clone()?;
+        let rows = self.channel_rows();
+        Some(ControlJob::new(move || {
+            CompletedWork::SaveChannels(session_id, request_id, store.save(&rows))
+        }))
     }
 
     /// 同级里有没有重名（`ignore` 是自己，改名时要排掉）。
@@ -1110,6 +1294,7 @@ impl Server {
         session_id: SessionId,
         request_id: u64,
         req: pb::CreateChannel,
+        job: &mut Option<ControlJob>,
     ) -> Vec<Action> {
         if let Some(actions) = self.require(session_id, request_id, perms::CREATE_CHANNEL) {
             return actions;
@@ -1167,7 +1352,8 @@ impl Server {
         channel.max_users = req.max_users;
         channel.position = self.children_of(req.parent_id).len() as u32;
         let id = self.insert_channel(channel);
-        let warning = self.note_channel_change(id, "create");
+        self.note_channel_change(id, "create");
+        *job = self.channel_save(session_id, request_id);
 
         let mut actions = Vec::new();
         if let Some(state) = self.channel_state(id) {
@@ -1176,12 +1362,6 @@ impl Server {
                     channel: Some(state),
                 })),
             );
-        }
-        if let Some(message) = warning {
-            actions.push(Action::send(
-                session_id,
-                error_reply(request_id, pb::ErrorCode::Internal, &message),
-            ));
         }
         actions
     }
@@ -1192,6 +1372,7 @@ impl Server {
         session_id: SessionId,
         request_id: u64,
         req: pb::UpdateChannel,
+        job: &mut Option<ControlJob>,
     ) -> Vec<Action> {
         if let Some(actions) = self.require(session_id, request_id, perms::MANAGE_CHANNEL) {
             return actions;
@@ -1268,7 +1449,8 @@ impl Server {
                 channel.flags = flags & KNOWN_CHANNEL_FLAGS;
             }
         }
-        let warning = self.note_channel_change(req.channel_id, "update");
+        self.note_channel_change(req.channel_id, "update");
+        *job = self.channel_save(session_id, request_id);
 
         let mut actions = Vec::new();
         if let Some(state) = self.channel_state(req.channel_id) {
@@ -1277,12 +1459,6 @@ impl Server {
                     channel: Some(state),
                 })),
             );
-        }
-        if let Some(message) = warning {
-            actions.push(Action::send(
-                session_id,
-                error_reply(request_id, pb::ErrorCode::Internal, &message),
-            ));
         }
         actions
     }
@@ -1296,6 +1472,7 @@ impl Server {
         session_id: SessionId,
         request_id: u64,
         req: pb::MoveChannel,
+        job: &mut Option<ControlJob>,
     ) -> Vec<Action> {
         if let Some(actions) = self.require(session_id, request_id, perms::MANAGE_CHANNEL) {
             return actions;
@@ -1372,7 +1549,8 @@ impl Server {
             let old_order = self.children_of(old_parent);
             self.renumber(old_parent, &old_order);
         }
-        let warning = self.note_channel_change(req.channel_id, "move");
+        self.note_channel_change(req.channel_id, "move");
+        *job = self.channel_save(session_id, request_id);
 
         // 广播受影响的每一个频道：客户端按 id 覆盖，所以兄弟的 position 变化也要发，
         // 否则它那边的顺序会和服务器的顺序不一致。
@@ -1392,12 +1570,6 @@ impl Server {
                 )));
             }
         }
-        if let Some(message) = warning {
-            actions.push(Action::send(
-                session_id,
-                error_reply(request_id, pb::ErrorCode::Internal, &message),
-            ));
-        }
         actions
     }
 
@@ -1407,6 +1579,7 @@ impl Server {
         session_id: SessionId,
         request_id: u64,
         req: pb::DeleteChannel,
+        job: &mut Option<ControlJob>,
     ) -> Vec<Action> {
         if let Some(actions) = self.require(session_id, request_id, perms::MANAGE_CHANNEL) {
             return actions;
@@ -1456,7 +1629,8 @@ impl Server {
         }
         let order = self.children_of(parent);
         self.renumber(parent, &order);
-        let warning = self.note_channel_change(req.channel_id, "delete");
+        self.note_channel_change(req.channel_id, "delete");
+        *job = self.channel_save(session_id, request_id);
 
         let mut actions = Vec::new();
         // 先发删除，再发兄弟的新位置：客户端按顺序处理，中间不会出现「顺序错了」的一瞬。
@@ -1475,12 +1649,6 @@ impl Server {
                     },
                 )));
             }
-        }
-        if let Some(message) = warning {
-            actions.push(Action::send(
-                session_id,
-                error_reply(request_id, pb::ErrorCode::Internal, &message),
-            ));
         }
         actions
     }

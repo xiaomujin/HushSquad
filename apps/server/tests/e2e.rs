@@ -146,6 +146,19 @@ struct Client {
 
 impl Client {
     async fn connect(harness: &Harness, user: &str, password: &str) -> Self {
+        let mut client = Self::open(harness).await;
+        client.send_control(client.auth(user, password)).await;
+        let result = client
+            .expect(|m| matches!(m.kind, Some(Kind::AuthResult(_))))
+            .await;
+        let Some(Kind::AuthResult(result)) = result.kind else {
+            unreachable!()
+        };
+        assert!(result.ok, "{user} 认证失败：{}", result.message);
+        client
+    }
+
+    async fn open(harness: &Harness) -> Self {
         let tcp = TcpStream::connect(harness.control_addr)
             .await
             .expect("连控制面");
@@ -196,16 +209,6 @@ impl Client {
             .expect("客户端导出器");
         client.keys =
             transport::derive_voice_keys(&exporter, client.session_id, hello.key_epoch as u16);
-
-        client.send_control(client.auth(user, password)).await;
-        let result = client
-            .expect(|m| matches!(m.kind, Some(Kind::AuthResult(_))))
-            .await;
-        let Some(Kind::AuthResult(result)) = result.kind else {
-            unreachable!()
-        };
-        assert!(result.ok, "{user} 认证失败：{}", result.message);
-
         client
     }
 
@@ -570,4 +573,149 @@ async fn clients_keep_seeing_each_other_after_switching_channels() {
         .send_voice(harness.voice_addr, b"after-departure")
         .await;
     assert_eq!(carol.recv_voice().await, b"after-departure");
+}
+
+#[derive(Debug)]
+struct Pause {
+    entered: Arc<tokio::sync::Notify>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Pause {
+    fn new() -> (Self, Arc<tokio::sync::Notify>, std::sync::mpsc::Sender<()>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, receiver) = std::sync::mpsc::channel();
+        (
+            Self {
+                entered: Arc::clone(&entered),
+                release: Mutex::new(receiver),
+            },
+            entered,
+            release,
+        )
+    }
+
+    fn wait(&self) -> bool {
+        self.entered.notify_one();
+        self.release.lock().unwrap().recv_timeout(TIMEOUT).is_ok()
+    }
+}
+
+impl server_core::Authenticator for Pause {
+    fn authenticate(
+        &self,
+        _: server_core::AuthMethod<'_>,
+    ) -> Result<server_core::AuthOutcome, server_core::auth::AuthError> {
+        if !self.wait() {
+            return Err(server_core::auth::AuthError::Internal);
+        }
+        Ok(server_core::AuthOutcome {
+            user_id: 3,
+            name: "carol".to_owned(),
+            perms: server_core::perms::MEMBER,
+            device_token: Vec::new(),
+        })
+    }
+}
+
+impl server_core::ChannelStore for Pause {
+    fn load(&self) -> Result<Vec<server_core::ChannelRow>, String> {
+        Ok(Vec::new())
+    }
+
+    fn save(&self, _: &[server_core::ChannelRow]) -> Result<(), String> {
+        self.wait()
+            .then_some(())
+            .ok_or_else(|| "没有收到测试释放信号".to_owned())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_continues_during_blocking_control_work() {
+    let harness = Harness::start().await;
+    let mut alice = Client::connect(&harness, "alice", "alice-pw").await;
+    let mut bob = Client::connect(&harness, "bob", "bob-pw").await;
+    alice.join(1).await;
+    bob.join(1).await;
+    alice.sync_epoch().await;
+    alice.bind_voice(harness.voice_addr).await;
+    bob.bind_voice(harness.voice_addr).await;
+
+    let (auth, auth_started, finish_auth) = Pause::new();
+    harness
+        .shared
+        .server
+        .lock()
+        .unwrap()
+        .set_authenticator(Box::new(auth));
+    let mut carol = Client::open(&harness).await;
+    let carol_session = carol.session_id;
+    carol.send_control(carol.auth("carol", "carol-pw")).await;
+    tokio::time::timeout(TIMEOUT, auth_started.notified())
+        .await
+        .unwrap();
+    alice.send_voice(harness.voice_addr, b"during-auth").await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), bob.recv_voice())
+            .await
+            .unwrap(),
+        b"during-auth"
+    );
+
+    drop(carol);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while harness
+            .shared
+            .server
+            .lock()
+            .unwrap()
+            .session(carol_session)
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("认证等待期间也应观察到连接关闭");
+    finish_auth.send(()).unwrap();
+    alice.sync_roster().await;
+    assert!(!harness.shared.server.lock().unwrap().drain_events().into_iter().any(|event| {
+        matches!(event, server_core::Event::AuthOk { session, .. } if session == carol_session)
+    }));
+
+    let (store, save_started, finish_save) = Pause::new();
+    {
+        let mut server = harness.shared.server.lock().unwrap();
+        server.set_channel_store(Box::new(store));
+        server.session_mut(alice.session_id).unwrap().perms = server_core::perms::OWNER_ROLE;
+    }
+    alice
+        .send_control(ControlMessage {
+            protocol: PROTOCOL_VERSION,
+            request_id: 5,
+            kind: Some(Kind::CreateChannel(pb::CreateChannel {
+                name: "另一个频道".to_owned(),
+                ..Default::default()
+            })),
+        })
+        .await;
+    tokio::time::timeout(TIMEOUT, save_started.notified())
+        .await
+        .unwrap();
+    alice.send_voice(harness.voice_addr, b"during-save").await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), bob.recv_voice())
+            .await
+            .unwrap(),
+        b"during-save"
+    );
+    finish_save.send(()).unwrap();
+    alice.sync_roster().await;
+    assert!(
+        alice
+            .roster
+            .channels()
+            .values()
+            .any(|channel| channel.name == "另一个频道")
+    );
 }

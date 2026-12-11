@@ -80,12 +80,33 @@ impl server_core::UserAdmin for MemAdmin {
         Ok(self.users.lock().expect("锁没中毒").clone())
     }
 
-    fn set_perms(&self, user_id: u32, perms: u64) -> Result<(), server_core::auth::AuthError> {
+    fn set_perms_batch(
+        &self,
+        expected: &[(u32, u64)],
+        changes: &[(u32, u64)],
+    ) -> Result<(), server_core::auth::AuthError> {
+        use std::collections::BTreeMap;
+
         let mut users = self.users.lock().expect("锁没中毒");
-        let Some(entry) = users.iter_mut().find(|entry| entry.user_id == user_id) else {
+        let current: BTreeMap<_, _> = users
+            .iter()
+            .map(|user| (user.user_id, user.perms))
+            .collect();
+        if expected.len() != current.len()
+            || expected.iter().copied().collect::<BTreeMap<_, _>>() != current
+        {
+            return Err(server_core::auth::AuthError::Conflict);
+        }
+        if changes.iter().any(|(id, _)| !current.contains_key(id)) {
             return Err(server_core::auth::AuthError::UnknownUser);
-        };
-        entry.perms = perms;
+        }
+        for &(id, perms) in changes {
+            let entry = users
+                .iter_mut()
+                .find(|user| user.user_id == id)
+                .expect("账号已检查");
+            entry.perms = perms;
+        }
         Ok(())
     }
 }

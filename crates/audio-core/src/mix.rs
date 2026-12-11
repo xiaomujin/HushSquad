@@ -5,8 +5,8 @@
 //! 每路的抖动缓冲各自解出 PCM（P4-2），混音是最后一公里。它跑在音频回调里，所以：
 //!
 //! - 轨数上限是**编译期常数** [`MAX_TRACKS`]，槽位是定长数组，不扩容；
-//! - 控制指令（音量/静音/独听/增删轨）走**无锁环**，音频侧只 `pop`，不加锁不分配；
-//! - 控制侧（UI 线程）可以 `Mutex`——那不是实时路径，但推送本身仍然是 O(1)。
+//! - 增删轨和主音量走有界无锁环；每轨的音量、静音和独听使用独立的原子快照；
+//! - 音频侧只消费指令和读取快照，不加锁、不申请内存。
 //!
 //! # 增益变化必须是渐变的
 //!
@@ -34,6 +34,7 @@
 //! 拐点，只有真的过载时才介入，而且**永远不会有硬削**。过载量仍然如实计数
 //! （[`MixStats::clipped_samples`] = 求和后超过满量程的样本数），UI 可以据此提示「混音过载」。
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::receive::PcmReceiver;
@@ -76,49 +77,57 @@ impl TrackSource for PcmReceiver {
     }
 }
 
-/// 控制指令。
-///
-/// 全部走一条无锁环：音频线程只 `pop`，控制线程只 `push`。`Box` 在**控制侧**分配，
-/// 音频侧只拿到一个已经存在的指针。
-pub enum MixCommand {
-    /// 在某个槽位放一路音源（覆盖原有）。
-    Add {
-        /// 槽位（0..[`MAX_TRACKS`]）。
-        slot: u8,
-        /// 音源。
-        source: Box<dyn TrackSource>,
-    },
-    /// 清空某个槽位。
-    Remove {
-        /// 槽位。
-        slot: u8,
-    },
-    /// 设置某轨音量（dB）。
-    SetGain {
-        /// 槽位。
-        slot: u8,
-        /// 分贝值，会被夹到 [`MIN_GAIN_DB`]..=[`MAX_GAIN_DB`]。
-        db: f32,
-    },
-    /// 设置某轨静音。
-    SetMuted {
-        /// 槽位。
-        slot: u8,
-        /// 是否静音。
-        muted: bool,
-    },
-    /// 设置某轨独听。
-    SetSolo {
-        /// 槽位。
-        slot: u8,
-        /// 是否独听。
-        solo: bool,
-    },
-    /// 设置主音量（dB）。
-    SetMaster {
-        /// 分贝值，会被夹到 [`MIN_GAIN_DB`]..=[`MAX_GAIN_DB`]。
-        db: f32,
-    },
+/// 一路音源的音量、静音和独听设置。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TrackSettings {
+    /// 分贝值，会被夹到 [`MIN_GAIN_DB`]..=[`MAX_GAIN_DB`]，NaN 按 0 dB 处理。
+    pub gain_db: f32,
+    /// 是否静音。
+    pub muted: bool,
+    /// 是否独听。
+    pub solo: bool,
+}
+
+impl TrackSettings {
+    fn pack(self) -> u64 {
+        let gain_db = if self.gain_db.is_nan() {
+            0.0
+        } else {
+            self.gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB)
+        };
+        u64::from(gain_db.to_bits()) | (u64::from(self.muted) << 32) | (u64::from(self.solo) << 33)
+    }
+
+    fn unpack(bits: u64) -> Self {
+        Self {
+            gain_db: f32::from_bits(bits as u32),
+            muted: bits & (1 << 32) != 0,
+            solo: bits & (1 << 33) != 0,
+        }
+    }
+}
+
+/// 一路音源的控制句柄。复用槽位后，旧句柄仍只指向旧音源的设置。
+#[derive(Clone)]
+pub struct TrackControl(Arc<AtomicU64>);
+
+impl TrackControl {
+    /// 一次发布该音源的整份设置。回调每帧只读取最新快照，更新不占用指令环。
+    pub fn set_settings(&self, settings: TrackSettings) {
+        // 整份设置都在同一个原子值中，无需同步其他内存。
+        self.0.store(settings.pack(), Ordering::Relaxed);
+    }
+
+    fn settings(&self) -> TrackSettings {
+        TrackSettings::unpack(self.0.load(Ordering::Relaxed))
+    }
+}
+
+// 音源和初始设置一同入队。Box 和设置句柄都在控制侧分配。
+enum MixCommand {
+    Add { slot: u8, track: Track },
+    Remove { slot: u8 },
+    SetMaster { db: f32 },
 }
 
 /// 控制侧的出错原因。
@@ -161,25 +170,11 @@ pub struct MixStats {
     pub peak: f32,
 }
 
-struct Slot {
-    source: Option<Box<dyn TrackSource>>,
-    gain_db: f32,
-    muted: bool,
-    solo: bool,
-    /// 当前线性增益（逐帧向目标逼近）。
-    gain: f32,
-}
-
-impl Default for Slot {
-    fn default() -> Self {
-        Self {
-            source: None,
-            gain_db: 0.0,
-            muted: false,
-            solo: false,
-            gain: 1.0,
-        }
-    }
+struct Track {
+    source: Box<dyn TrackSource>,
+    control: TrackControl,
+    /// 当前线性增益。新轨尚无上一帧增益，直接从首帧的有效目标开始。
+    gain: Option<f32>,
 }
 
 /// 静态软限幅：拐点以下原样通过，以上按 `tanh` 压向 ±1。
@@ -206,10 +201,11 @@ fn db_to_linear(db: f32) -> f32 {
 
 /// 混音器（音频线程持有）。
 pub struct Mixer {
-    slots: [Slot; MAX_TRACKS],
+    slots: [Option<Track>; MAX_TRACKS],
     commands: rtrb::Consumer<MixCommand>,
     master_db: f32,
     master_gain: f32,
+    deafened: Arc<AtomicBool>,
 }
 
 impl Mixer {
@@ -217,15 +213,18 @@ impl Mixer {
     #[must_use]
     pub fn new() -> (Self, MixControl) {
         let (producer, consumer) = rtrb::RingBuffer::new(COMMAND_CAPACITY);
+        let deafened = Arc::new(AtomicBool::new(false));
         (
             Self {
-                slots: std::array::from_fn(|_| Slot::default()),
+                slots: std::array::from_fn(|_| None),
                 commands: consumer,
                 master_db: 0.0,
                 master_gain: 1.0,
+                deafened: Arc::clone(&deafened),
             },
             MixControl {
                 producer: Arc::new(Mutex::new(producer)),
+                deafened,
             },
         )
     }
@@ -235,44 +234,54 @@ impl Mixer {
         self.apply_commands();
 
         out.fill(0.0);
-        let any_solo = self
+        // 每轨只读取一次，使独听判定和这一帧实际使用的设置来自同一份快照。
+        let settings = self
             .slots
-            .iter()
-            .any(|slot| slot.solo && slot.source.is_some());
+            .each_ref()
+            .map(|slot| slot.as_ref().map(|track| track.control.settings()));
+        let any_solo = settings.iter().flatten().any(|settings| settings.solo);
 
         let mut stats = MixStats::default();
         // 栈上的临时帧：每轨解出来的 PCM 先落这里，再按增益累加。
         let mut scratch: Frame = [0.0; FRAME_SAMPLES];
 
-        for slot in &mut self.slots {
-            let Some(source) = slot.source.as_mut() else {
+        for (slot, settings) in self.slots.iter_mut().zip(settings) {
+            let (Some(track), Some(settings)) = (slot.as_mut(), settings) else {
                 continue;
             };
             stats.tracks += 1;
-            if !source.pull_frame(&mut scratch) {
+            if !track.source.pull_frame(&mut scratch) {
                 stats.underruns += 1;
             }
 
-            let target = if slot.muted || (any_solo && !slot.solo) {
+            let target = if settings.muted || (any_solo && !settings.solo) {
                 0.0
             } else {
-                db_to_linear(slot.gain_db)
+                db_to_linear(settings.gain_db)
             };
             if target > 0.0 {
                 stats.sounding += 1;
             }
 
             // 一帧内线性推到目标：静音、独听、音量调整都走这条路，所以都不会「咔」。
-            let step = (target - slot.gain) / FRAME_SAMPLES as f32;
-            let mut gain = slot.gain;
+            let mut gain = track.gain.unwrap_or(target);
+            let step = (target - gain) / FRAME_SAMPLES as f32;
             for (acc, sample) in out.iter_mut().zip(scratch.iter()) {
                 gain += step;
                 *acc += sample * gain;
             }
-            slot.gain = target;
+            track.gain = Some(target);
         }
 
-        // 主音量同样渐变。
+        if self.deafened.load(Ordering::Relaxed) {
+            // 继续消耗各轨的 PCM，防止解除闭听时播放积压的声音。
+            out.fill(0.0);
+            self.master_gain = 0.0;
+            stats.sounding = 0;
+            return stats;
+        }
+
+        // 主音量同样渐变，解除闭听时从零渐入。
         let master_target = db_to_linear(self.master_db);
         let master_step = (master_target - self.master_gain) / FRAME_SAMPLES as f32;
         let mut master = self.master_gain;
@@ -305,35 +314,14 @@ impl Mixer {
                 return;
             };
             match command {
-                MixCommand::Add { slot, source } => {
+                MixCommand::Add { slot, track } => {
                     if let Some(target) = self.slots.get_mut(usize::from(slot)) {
-                        // 新音源从目标增益开始，不从 1.0 渐变过去（那是白给的一次淡入）。
-                        target.gain = if target.muted {
-                            0.0
-                        } else {
-                            db_to_linear(target.gain_db)
-                        };
-                        target.source = Some(source);
+                        *target = Some(track);
                     }
                 }
                 MixCommand::Remove { slot } => {
                     if let Some(target) = self.slots.get_mut(usize::from(slot)) {
-                        target.source = None;
-                    }
-                }
-                MixCommand::SetGain { slot, db } => {
-                    if let Some(target) = self.slots.get_mut(usize::from(slot)) {
-                        target.gain_db = db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
-                    }
-                }
-                MixCommand::SetMuted { slot, muted } => {
-                    if let Some(target) = self.slots.get_mut(usize::from(slot)) {
-                        target.muted = muted;
-                    }
-                }
-                MixCommand::SetSolo { slot, solo } => {
-                    if let Some(target) = self.slots.get_mut(usize::from(slot)) {
-                        target.solo = solo;
+                        *target = None;
                     }
                 }
                 MixCommand::SetMaster { db } => {
@@ -349,7 +337,7 @@ impl Mixer {
     /// 别拿它当「指令已经执行」的凭据。
     #[must_use]
     pub fn has_track(&self, slot: usize) -> bool {
-        self.slots.get(slot).is_some_and(|s| s.source.is_some())
+        self.slots.get(slot).is_some_and(Option::is_some)
     }
 }
 
@@ -357,45 +345,48 @@ impl Mixer {
 #[derive(Clone)]
 pub struct MixControl {
     producer: Arc<Mutex<rtrb::Producer<MixCommand>>>,
+    deafened: Arc<AtomicBool>,
 }
 
 impl MixControl {
-    /// 在某槽位放一路音源（覆盖原有）。
-    pub fn add_track(&self, slot: usize, source: Box<dyn TrackSource>) -> Result<(), MixError> {
+    /// 闭听从下一混音帧起覆盖全部轨道，无需等待指令入队。
+    pub fn set_deafened(&self, deafened: bool) {
+        self.deafened.store(deafened, Ordering::Relaxed);
+    }
+
+    /// 在某槽位挂入使用默认设置的音源（覆盖原有），返回这一路的控制句柄。
+    pub fn add_track(
+        &self,
+        slot: usize,
+        source: Box<dyn TrackSource>,
+    ) -> Result<TrackControl, MixError> {
+        self.add_track_with_settings(slot, source, TrackSettings::default())
+    }
+
+    /// 在某槽位挂入音源及其首帧设置（覆盖原有），返回这一路的控制句柄。
+    pub fn add_track_with_settings(
+        &self,
+        slot: usize,
+        source: Box<dyn TrackSource>,
+        settings: TrackSettings,
+    ) -> Result<TrackControl, MixError> {
+        let slot = slot_of(slot)?;
+        let control = TrackControl(Arc::new(AtomicU64::new(settings.pack())));
         self.push(MixCommand::Add {
-            slot: slot_of(slot)?,
-            source,
-        })
+            slot,
+            track: Track {
+                source,
+                control: control.clone(),
+                gain: None,
+            },
+        })?;
+        Ok(control)
     }
 
     /// 清空某槽位。
     pub fn remove_track(&self, slot: usize) -> Result<(), MixError> {
         self.push(MixCommand::Remove {
             slot: slot_of(slot)?,
-        })
-    }
-
-    /// 设置某轨音量（dB）。
-    pub fn set_gain_db(&self, slot: usize, db: f32) -> Result<(), MixError> {
-        self.push(MixCommand::SetGain {
-            slot: slot_of(slot)?,
-            db,
-        })
-    }
-
-    /// 设置某轨静音。
-    pub fn set_muted(&self, slot: usize, muted: bool) -> Result<(), MixError> {
-        self.push(MixCommand::SetMuted {
-            slot: slot_of(slot)?,
-            muted,
-        })
-    }
-
-    /// 设置某轨独听。
-    pub fn set_solo(&self, slot: usize, solo: bool) -> Result<(), MixError> {
-        self.push(MixCommand::SetSolo {
-            slot: slot_of(slot)?,
-            solo,
         })
     }
 
@@ -502,7 +493,7 @@ mod tests {
     fn gain_change_ramps_over_one_frame() {
         // 阶跃改增益会「咔」：第一帧必须是从旧值渐变过来的，第二帧才到目标。
         let (mut mixer, control) = mixer();
-        control
+        let track = control
             .add_track(0, FakeSource::dc(0.5, 8))
             .expect("加轨失败");
         let mut frame: Frame = [0.0; FRAME_SAMPLES];
@@ -510,7 +501,10 @@ mod tests {
         assert!((frame[0] - 0.5).abs() < 1e-6, "第一帧应当是 0 dB");
 
         // 降到 -6 dB（线性 0.501）。
-        control.set_gain_db(0, -6.0).expect("改音量失败");
+        track.set_settings(TrackSettings {
+            gain_db: -6.0,
+            ..TrackSettings::default()
+        });
         mixer.mix(&mut frame);
         assert!(
             frame[0] < 0.5 && frame[0] > 0.25,
@@ -530,12 +524,15 @@ mod tests {
     #[test]
     fn mute_fades_out_instead_of_cutting() {
         let (mut mixer, control) = mixer();
-        control
+        let track = control
             .add_track(0, FakeSource::dc(0.5, 8))
             .expect("加轨失败");
         let mut frame: Frame = [0.0; FRAME_SAMPLES];
         mixer.mix(&mut frame);
-        control.set_muted(0, true).expect("静音失败");
+        track.set_settings(TrackSettings {
+            muted: true,
+            ..TrackSettings::default()
+        });
         mixer.mix(&mut frame);
         assert!(
             frame[0] > 0.0 && frame[0] < 0.5,
@@ -552,13 +549,16 @@ mod tests {
         control
             .add_track(0, FakeSource::dc(0.25, 8))
             .expect("加轨失败");
-        control
+        let track = control
             .add_track(1, FakeSource::dc(0.25, 8))
             .expect("加轨失败");
         let frame = settle(&mut mixer);
         assert!((frame[0] - 0.5).abs() < 1e-6, "两路都在时应为 0.5");
 
-        control.set_solo(1, true).expect("独听失败");
+        track.set_settings(TrackSettings {
+            solo: true,
+            ..TrackSettings::default()
+        });
         let frame = settle(&mut mixer);
         assert!(
             (frame[0] - 0.25).abs() < 1e-6,
@@ -572,16 +572,21 @@ mod tests {
         let (mut mixer, control) = mixer();
         for slot in 0..3 {
             control
-                .add_track(slot, FakeSource::dc(0.25, 8))
+                .add_track_with_settings(
+                    slot,
+                    FakeSource::dc(0.25, 8),
+                    TrackSettings {
+                        solo: slot != 1,
+                        ..TrackSettings::default()
+                    },
+                )
                 .expect("加轨失败");
         }
-        control.set_solo(0, true).expect("独听失败");
-        control.set_solo(2, true).expect("独听失败");
-        let frame = settle(&mut mixer);
+        let mut frame = [0.0; FRAME_SAMPLES];
+        mixer.mix(&mut frame);
         assert!(
-            (frame[0] - 0.5).abs() < 1e-6,
-            "独听两轨应当是 0.25 + 0.25，实际 {}",
-            frame[0]
+            frame.iter().all(|&sample| sample == 0.5),
+            "独听两轨应当是 0.25 + 0.25，首帧也不能播出非独听轨"
         );
     }
 
@@ -589,13 +594,113 @@ mod tests {
     fn muted_track_stays_muted_under_solo() {
         // 静音优先于独听：自己点了静音，别人怎么独听都不该把自己放出来。
         let (mut mixer, control) = mixer();
-        control
+        let track = control
             .add_track(0, FakeSource::dc(0.25, 8))
             .expect("加轨失败");
-        control.set_muted(0, true).expect("静音失败");
-        control.set_solo(0, true).expect("独听失败");
-        let frame = settle(&mut mixer);
+        track.set_settings(TrackSettings {
+            muted: true,
+            solo: true,
+            ..TrackSettings::default()
+        });
+        let mut frame = [0.0; FRAME_SAMPLES];
+        mixer.mix(&mut frame);
         assert!(frame.iter().all(|x| *x == 0.0), "静音 + 独听应当仍是静音");
+    }
+
+    #[test]
+    fn deafen_covers_new_tracks_even_when_the_command_queue_is_full() {
+        let (mut mixer, control) = mixer();
+        control.add_track(0, FakeSource::dc(0.25, 8)).unwrap();
+        control.add_track(1, FakeSource::dc(0.25, 8)).unwrap();
+        for _ in 2..COMMAND_CAPACITY {
+            control.set_master_db(0.0).unwrap();
+        }
+        assert_eq!(control.set_master_db(0.0), Err(MixError::CommandQueueFull));
+        control.set_deafened(true);
+        let mut frame: Frame = [1.0; FRAME_SAMPLES];
+        let stats = mixer.mix(&mut frame);
+        assert_eq!(stats.tracks, 2);
+        assert_eq!(stats.sounding, 0);
+        assert!(frame.iter().all(|sample| *sample == 0.0));
+
+        control.set_deafened(false);
+        mixer.mix(&mut frame);
+        assert!((0.0..0.01).contains(&frame[0]));
+        assert!((frame[FRAME_SAMPLES - 1] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn full_mixer_uses_latest_track_settings_even_with_a_full_command_ring() {
+        let (mut mixer, control) = mixer();
+        let tracks: Vec<_> = (0..MAX_TRACKS)
+            .map(|slot| control.add_track(slot, FakeSource::dc(0.01, 4)).unwrap())
+            .collect();
+        let mut frame = [0.0; FRAME_SAMPLES];
+        assert_eq!(mixer.mix(&mut frame).sounding, MAX_TRACKS as u8);
+
+        for _ in 0..COMMAND_CAPACITY {
+            control.set_master_db(0.0).unwrap();
+        }
+        assert_eq!(control.set_master_db(0.0), Err(MixError::CommandQueueFull));
+        for update in 0..COMMAND_CAPACITY * 2 {
+            for track in &tracks {
+                track.set_settings(TrackSettings {
+                    gain_db: update as f32,
+                    muted: update % 2 == 0,
+                    solo: update % 2 == 1,
+                });
+            }
+        }
+        for (slot, track) in tracks.iter().enumerate() {
+            track.set_settings(TrackSettings {
+                gain_db: -6.0,
+                muted: slot == 1,
+                solo: slot < 2,
+            });
+        }
+
+        let stats = mixer.mix(&mut frame);
+        assert_eq!(stats.tracks, MAX_TRACKS as u8);
+        assert_eq!(stats.sounding, 1);
+        let expected = 0.01 * db_to_linear(-6.0);
+        assert!((frame[FRAME_SAMPLES - 1] - expected).abs() < 1e-5);
+        mixer.mix(&mut frame);
+        assert!(frame.iter().all(|&sample| (sample - expected).abs() < 1e-6));
+    }
+
+    #[test]
+    fn replacing_a_track_uses_its_own_settings_from_the_first_sample() {
+        let (mut mixer, control) = mixer();
+        let muted_solo = TrackSettings {
+            muted: true,
+            solo: true,
+            ..TrackSettings::default()
+        };
+        let old = control
+            .add_track_with_settings(0, FakeSource::dc(0.25, 4), muted_solo)
+            .unwrap();
+        let mut frame = [1.0; FRAME_SAMPLES];
+        mixer.mix(&mut frame);
+        assert!(frame.iter().all(|&sample| sample == 0.0));
+
+        control.remove_track(0).unwrap();
+        control
+            .add_track_with_settings(
+                0,
+                FakeSource::dc(0.25, 4),
+                TrackSettings {
+                    gain_db: -6.0,
+                    ..TrackSettings::default()
+                },
+            )
+            .unwrap();
+        old.set_settings(muted_solo);
+
+        let stats = mixer.mix(&mut frame);
+        assert_eq!(stats.tracks, 1);
+        assert_eq!(stats.sounding, 1);
+        let expected = 0.25 * db_to_linear(-6.0);
+        assert!(frame.iter().all(|&sample| (sample - expected).abs() < 1e-6));
     }
 
     #[test]
@@ -708,10 +813,13 @@ mod tests {
     #[test]
     fn gain_is_clamped_to_the_allowed_range() {
         let (mut mixer, control) = mixer();
-        control
+        let track = control
             .add_track(0, FakeSource::dc(0.1, 4))
             .expect("加轨失败");
-        control.set_gain_db(0, 999.0).expect("改音量失败");
+        track.set_settings(TrackSettings {
+            gain_db: 999.0,
+            ..TrackSettings::default()
+        });
         let frame = settle(&mut mixer);
         let expected = 0.1 * db_to_linear(MAX_GAIN_DB);
         assert!(
@@ -723,10 +831,10 @@ mod tests {
     #[test]
     fn out_of_range_slot_is_rejected() {
         let (_mixer, control) = mixer();
-        assert_eq!(
-            control.set_gain_db(MAX_TRACKS, 0.0),
+        assert!(matches!(
+            control.add_track(MAX_TRACKS, FakeSource::dc(0.1, 1)),
             Err(MixError::SlotOutOfRange { slot: MAX_TRACKS })
-        );
+        ));
     }
 
     #[test]

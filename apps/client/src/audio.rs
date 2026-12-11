@@ -202,6 +202,11 @@ impl Capture {
     /// 区分「说话」和「风扇」。`1.0` 表示这条链不提供 VAD（见 `Stage::process`），
     /// 那时门控退化成只看能量，不是「一直发」。
     pub fn pull(&mut self) -> Option<(Frame, f32)> {
+        self.pull_with_input(true)
+            .map(|(frame, vad, _)| (frame, vad))
+    }
+
+    pub(crate) fn pull_with_input(&mut self, allow_input: bool) -> Option<(Frame, f32, f32)> {
         if self.ring.slots() < FRAME_SAMPLES {
             self.starved += 1;
             return None;
@@ -218,9 +223,24 @@ impl Capture {
         }
         // 处理链的返回值是这一帧的 VAD 概率。以前这里把它丢掉（DTX 走峰值判定），
         // 现在它是语音激活的门控判据：丢在这里就等于没有门控。
+        let peak = |samples: &Frame| samples.iter().fold(0.0_f32, |acc, s| acc.max(s.abs()));
+        let unprocessed_peak = (!allow_input).then(|| {
+            let raw_peak = peak(&frame);
+            frame.fill(0.0);
+            raw_peak
+        });
         let vad = self.chain.process(&mut frame);
         self.frames += 1;
-        Some((frame, vad))
+        Some((frame, vad, unprocessed_peak.unwrap_or_else(|| peak(&frame))))
+    }
+
+    /// 丢弃当前应用采集环中的样本，包括不足一帧的剩余样本。
+    /// 设备或正在执行的回调可能稍后递交在此之前采集的样本。
+    pub fn discard_queued(&mut self) {
+        let queued = self.ring.slots();
+        if let Ok(chunk) = self.ring.read_chunk(queued) {
+            chunk.commit_all();
+        }
     }
 
     /// 编码一帧，返回写入 `out` 的字节数（0 = 编码失败）。

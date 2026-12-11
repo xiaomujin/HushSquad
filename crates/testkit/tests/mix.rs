@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use audio_core::receive::{IncomingPacket, ReceivePath};
 use audio_core::{
-    AudioCodec, FRAME_SAMPLES, Frame, MAX_PACKET_BYTES, MAX_TRACKS, Mixer, OpusCodec,
+    AudioCodec, FRAME_SAMPLES, Frame, MAX_PACKET_BYTES, MAX_TRACKS, Mixer, OpusCodec, TrackSettings,
 };
 
 use testkit::alloc;
@@ -152,14 +152,15 @@ fn soft_limiter_cost_when_everything_is_overloaded() {
 }
 
 #[test]
-fn solo_and_mute_work_through_the_command_ring() {
-    // 端到端验证控制侧：真实接收路径 + 指令环 + 混音。
+fn solo_and_mute_apply_in_the_real_receive_path() {
+    // 端到端验证真实接收路径上的逐轨设置。
     let (mut mixer, control) = Mixer::new();
     let mut senders = Vec::new();
     let mut paths = Vec::new();
+    let mut tracks = Vec::new();
     for slot in 0..2 {
         let (tx, path, pcm) = ReceivePath::new(SENDER_BASE + slot as u32, 64, 8).expect("构造");
-        control.add_track(slot, Box::new(pcm)).expect("加轨失败");
+        tracks.push(control.add_track(slot, Box::new(pcm)).expect("加轨失败"));
         senders.push(tx);
         paths.push(path);
     }
@@ -188,11 +189,18 @@ fn solo_and_mute_work_through_the_command_ring() {
     let both = run(&mut mixer, 0);
     assert!(both > 0.0, "两路都在却没声音");
 
-    control.set_solo(0, true).expect("独听失败");
+    let solo = TrackSettings {
+        solo: true,
+        ..TrackSettings::default()
+    };
+    tracks[0].set_settings(solo);
     let soloed = run(&mut mixer, 1);
     assert!(soloed < both, "独听之后峰值应当变小：{soloed} vs {both}");
 
-    control.set_muted(0, true).expect("静音失败");
+    tracks[0].set_settings(TrackSettings {
+        muted: true,
+        ..solo
+    });
     // 静音是 10 ms 淡出，不是硬切：第一帧还有残留，第二帧才是 0。
     let fading = run(&mut mixer, 2);
     assert!(

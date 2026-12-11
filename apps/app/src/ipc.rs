@@ -18,7 +18,6 @@
 //! | `list_devices` | 真的（cpal 枚举 + 采样率区间） |
 //! | `selftest` | **还没有**：返回一条明确的错误，不假装在测 |
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hushsquad_client::VoiceMode;
@@ -27,10 +26,9 @@ use hushsquad_client::host::Command;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
-use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 use crate::ptt::{self, KeyBinding};
-use crate::session::{Event, Session};
+use crate::session::{Event, PttInput, Session, SharedLocalSettings};
 use crate::supervisor;
 
 /// 全局状态：最多一条会话 + 上行设置。
@@ -46,7 +44,7 @@ pub struct AppState {
     /// 串行化全局热键的注册、注销和换键，避免旧会话收尾与新会话注册互相覆盖。
     pub(crate) ptt_operation: Arc<Mutex<()>>,
     /// 键现在注册着吗。与 `ptt` 分开：键可以改，注册状态是运行时事实。
-    ptt_registered: Arc<AtomicBool>,
+    pub(crate) ptt_registration: Arc<Mutex<Option<ptt::Registration>>>,
     /// 重连监督线程用的共享标志（代次 / 断开 / 立即重试 / 压掉重连期间的错误）。
     pub(crate) signals: Arc<supervisor::Signals>,
 }
@@ -61,7 +59,7 @@ impl Default for AppState {
             }))),
             ptt: Arc::new(Mutex::new(KeyBinding::default())),
             ptt_operation: Arc::default(),
-            ptt_registered: Arc::default(),
+            ptt_registration: Arc::default(),
             signals: Arc::default(),
         }
     }
@@ -83,13 +81,16 @@ impl AppState {
         }
     }
 
-    /// 会话仍在频道中，且用户没有请求断开。
-    pub(crate) fn session_in_channel(&self) -> bool {
-        !self.is_stopping()
-            && self
-                .session
-                .lock()
-                .is_ok_and(|guard| guard.as_ref().is_some_and(Session::is_in_channel))
+    /// 当前会话的 PTT 输入，只有进频道之后才能注册全局热键。
+    pub(crate) fn ptt_input(&self) -> Option<Arc<PttInput>> {
+        if self.is_stopping() {
+            return None;
+        }
+        let session = self.session.lock().ok()?;
+        session
+            .as_ref()
+            .filter(|session| session.is_in_channel())
+            .map(Session::ptt_input)
     }
 
     /// 当前说话方式。
@@ -108,6 +109,9 @@ impl AppState {
             .lock()
             .map_err(|_| "会话状态锁中毒".to_owned())?;
         if let Some(session) = session.as_ref().filter(|session| !session.is_finished()) {
+            if voice.mode != settings.mode {
+                session.ptt_input().reset();
+            }
             session.send(settings.command());
         }
         *voice = settings;
@@ -128,14 +132,6 @@ impl AppState {
         }
     }
 
-    pub(crate) fn ptt_registered(&self) -> bool {
-        self.ptt_registered.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn set_ptt_registered(&self, registered: bool) {
-        self.ptt_registered.store(registered, Ordering::Release);
-    }
-
     /// 重连时把最新语音设置应用到新会话。与 `set_voice` 使用同一个加锁顺序，
     /// 一次改动要么写进启动配置，要么发给新会话的命令队列。
     pub(crate) fn restart_session(
@@ -144,6 +140,7 @@ impl AppState {
         events: Channel<Event>,
         app: AppHandle,
         generation: u64,
+        local: SharedLocalSettings,
     ) -> Option<Arc<crate::session::Watcher>> {
         let voice = self.voice.lock().ok()?;
         let mut slot = self.session.lock().ok()?;
@@ -151,7 +148,7 @@ impl AppState {
             return None;
         }
         voice.apply(&mut cfg);
-        let session = Session::start(cfg, events, app, Arc::clone(&self.signals));
+        let session = Session::start(cfg, events, app, Arc::clone(&self.signals), local);
         let watcher = session.watcher();
         *slot = Some(session);
         Some(watcher)
@@ -328,6 +325,8 @@ pub async fn connect(
     inner.signals.set_suppress_errors(false);
     let _ = inner.take_retry_now();
     let signals = Arc::clone(&inner.signals);
+    let local = SharedLocalSettings::default();
+    let session_local = Arc::clone(&local);
     let watcher = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         // 旧会话可能正在同步全局热键，需要读取会话和语音设置。不能持锁等待它退出。
         if let Some(previous) = for_blocking.take_session(generation)? {
@@ -345,7 +344,7 @@ pub async fn connect(
             return Err("连接已取消".to_owned());
         }
         *voice = ActiveVoiceSettings::from(&cfg);
-        let session = Session::start(cfg, events, for_blocking_app, signals);
+        let session = Session::start(cfg, events, for_blocking_app, signals, session_local);
         let watcher = session.watcher();
         *slot = Some(session);
         Ok(watcher)
@@ -361,6 +360,7 @@ pub async fn connect(
         watcher,
         generation,
         app,
+        local,
     );
     Ok(())
 }
@@ -458,12 +458,10 @@ pub async fn set_voice(
 
 /// 按住 / 松开。
 ///
-/// 真机上这条命令**不是**按键的入口：全局热键在 Rust 侧直接推 `Command::SetPtt`
-/// （见 `ptt.rs`），因为窗口没焦点时前端收不到 keydown。留着它是给浏览器 Mock 与
-/// 脚本联调用的——两边走的是同一个门控。
+/// 真机通常从全局热键采样。脚本也可通过同一注册代次写入按键状态。
 #[tauri::command]
 pub fn set_ptt(state: State<'_, AppState>, held: bool) -> Result<(), String> {
-    state.send(Command::SetPtt(held))
+    ptt::set_held(state.inner(), held)
 }
 
 // ---------------------------------------------------------------- 按键说话（B1）
@@ -491,11 +489,7 @@ pub async fn set_ptt_key(
         .lock()
         .map_err(|_| "全局热键状态锁中毒".to_owned())?;
     let previous = inner.ptt_key();
-    if inner.ptt_registered() {
-        // 旧的还注册着：先收回来，否则新旧两个键会同时有效。
-        let _ = app.global_shortcut().unregister(previous.shortcut());
-        inner.set_ptt_registered(false);
-    }
+    ptt::unregister_locked(&app, &inner)?;
     inner.set_ptt_key(binding.clone());
     if let Err(error) = ptt::sync_locked(&app, &inner) {
         inner.set_ptt_key(previous);

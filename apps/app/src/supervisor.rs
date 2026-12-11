@@ -34,7 +34,7 @@ use hushsquad_client::host::Phase;
 use tauri::ipc::Channel;
 
 use crate::ipc::AppState;
-use crate::session::{Event, Watcher};
+use crate::session::{Event, SharedLocalSettings, Watcher};
 
 /// 最多重连几次。10 次 × 退避（0.5…16 秒）≈ 一分半，够熬过服务器重启与 Wi-Fi 切换。
 const MAX_ATTEMPTS: u32 = 10;
@@ -54,10 +54,11 @@ pub fn watch(
     first: Arc<Watcher>,
     generation: u64,
     app: tauri::AppHandle,
+    local: SharedLocalSettings,
 ) {
     let _ = thread::Builder::new()
         .name("hushsquad-reconnect".to_owned())
-        .spawn(move || run(state, cfg, events, first, generation, app));
+        .spawn(move || run(state, cfg, events, first, generation, app, local));
 }
 
 fn run(
@@ -67,6 +68,7 @@ fn run(
     mut watcher: Arc<Watcher>,
     generation: u64,
     app: tauri::AppHandle,
+    local: SharedLocalSettings,
 ) {
     let mut attempt = 0;
     // 「这条会话链上有没有**成功过**」。只有成功过才值得重连：一次都没进过频道，
@@ -85,6 +87,14 @@ fn run(
             thread::sleep(POLL);
         }
         if stale(&state, generation) || state.is_stopping() {
+            return;
+        }
+        if let Some(error) = watcher.terminal_error() {
+            state.signals.set_suppress_errors(false);
+            let _ = events.send(Event::Phase {
+                phase: Phase::Error,
+                error: Some(error),
+            });
             return;
         }
         ever_reached |= watcher.reached_channel();
@@ -125,9 +135,13 @@ fn run(
         if let Some(channel) = last_channel {
             next.channel = channel.to_string();
         }
-        let Some(next_watcher) =
-            state.restart_session(next, events.clone(), app.clone(), generation)
-        else {
+        let Some(next_watcher) = state.restart_session(
+            next,
+            events.clone(),
+            app.clone(),
+            generation,
+            Arc::clone(&local),
+        ) else {
             return;
         };
         watcher = next_watcher;

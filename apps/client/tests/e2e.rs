@@ -15,6 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
+use hushsquad_client::host::{
+    AccountView, Command, Host, LocalSettings, MetersView, NetView, Phase, PttState, StateView,
+};
 use hushsquad_client::{Config, Summary};
 use hushsquad_server::SqliteAuth;
 use hushsquad_server::{Shared, control, voice};
@@ -367,7 +370,8 @@ fn the_certificate_is_remembered_and_a_change_is_refused() {
             store.fingerprint(&host).expect("读").is_some(),
             "首次连接应当记下指纹"
         );
-        store.trust(&host, &[0xAA; 32]).expect("改指纹");
+        assert!(store.forget(&host).expect("清理测试记录"));
+        store.pin_or_get(&host, &[0xAA; 32]).expect("写入测试指纹");
     }
 
     let error = spawn_client(harness.config(&["--user", "alice", "--password", "alice-pw"], &db))
@@ -395,4 +399,130 @@ fn an_explicit_ca_still_works() {
         .expect("线程没 panic")
         .expect("--ca 路径应当可用");
     assert!(summary.frames_out > 0);
+}
+
+struct AudioHost {
+    local: Arc<LocalSettings>,
+    states: std::sync::mpsc::Sender<StateView>,
+    ptt_tick: Option<std::cell::Cell<u64>>,
+}
+
+impl Host for AudioHost {
+    fn state(&self, state: &StateView) {
+        if state.phase == Phase::InChannel {
+            self.states.send(state.clone()).unwrap();
+        }
+    }
+
+    fn meters(&self, _: &MetersView) {}
+    fn net(&self, _: &NetView) {}
+    fn accounts(&self, _: &[AccountView]) {}
+    fn command(&self) -> Option<Command> {
+        let tick = self.ptt_tick.as_ref()?;
+        if tick.get() == 20 {
+            return Some(Command::Disconnect);
+        }
+        tick.set(tick.get() + 1);
+        None
+    }
+    fn local_settings(&self) -> Option<Arc<LocalSettings>> {
+        Some(Arc::clone(&self.local))
+    }
+    fn ptt_state(&self) -> Option<PttState> {
+        Some(match self.ptt_tick.as_ref()?.get() {
+            0..=8 => PttState::default(),
+            9..=16 => PttState {
+                revision: 1,
+                held: true,
+            },
+            _ => PttState {
+                revision: 2,
+                held: false,
+            },
+        })
+    }
+}
+
+#[test]
+fn reconnect_settings_keep_the_first_voice_frame_muted() {
+    let runtime = runtime();
+    let harness = Harness::start(&runtime, &[("alice", "alice-pw")]);
+    let db = harness.dir.join("reconnecting-client.db");
+    let local = Arc::new(LocalSettings {
+        muted: true,
+        deafened: true,
+        ..LocalSettings::default()
+    });
+    for _ in 0..2 {
+        let config = harness.config(
+            &[
+                "--user",
+                "alice",
+                "--password",
+                "alice-pw",
+                "--tone",
+                "440",
+                "--voice",
+                "open",
+                "--probe-interval",
+                "0",
+                "--run-for",
+                "1",
+            ],
+            &db,
+        );
+        let (states, snapshots) = std::sync::mpsc::channel();
+        let host = AudioHost {
+            local: Arc::clone(&local),
+            states,
+            ptt_tick: None,
+        };
+        let summary = runtime
+            .block_on(hushsquad_client::run_with(config, Some(Box::new(host))))
+            .expect("连接并加入频道");
+        assert_eq!(summary.frames_out, 0, "静音时常开模式也不得发送语音");
+        let first = snapshots.try_recv().expect("应发布已进房状态");
+        assert!(first.muted && first.deafened, "首个快照应包含本机设置");
+        let me = first
+            .members
+            .iter()
+            .find(|member| member.user_id == first.self_user_id)
+            .expect("进房后快照含自己的成员状态");
+        assert!(me.self_mute && me.self_deaf, "服务器也应已应用自我状态");
+    }
+}
+
+#[test]
+fn push_to_talk_sends_voice_without_replaying_preroll() {
+    let runtime = runtime();
+    let harness = Harness::start(&runtime, &[]);
+    let db = harness.dir.join("ptt-client.db");
+    let config = harness.config(
+        &[
+            "--tone",
+            "440",
+            "--voice",
+            "ptt",
+            "--preroll",
+            "3",
+            "--probe-interval",
+            "0",
+            "--run-for",
+            "1",
+        ],
+        &db,
+    );
+    let (states, _snapshots) = std::sync::mpsc::channel();
+    let host = AudioHost {
+        local: Arc::default(),
+        states,
+        ptt_tick: Some(std::cell::Cell::new(0)),
+    };
+    let summary = runtime
+        .block_on(hushsquad_client::run_with(config, Some(Box::new(host))))
+        .expect("连接并加入频道");
+    assert_eq!(summary.preroll_flushes, 0, "PTT 不能补发按下前的帧");
+    assert_eq!(summary.gated_frames, 12);
+    assert_eq!(summary.keepalives, 0);
+    assert_eq!(summary.frames_out, 8, "只发送按住期间的帧");
 }

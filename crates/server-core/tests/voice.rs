@@ -333,6 +333,22 @@ fn bind_moves_the_address_on_a_network_switch() {
 }
 
 #[test]
+fn reusing_an_address_clears_the_previous_sessions_binding() {
+    let mut s = server();
+    let previous = join(&mut s, "alice", "alice-pw", 1);
+    let current = common::connect(&mut s, "bob", "bob-pw", 2);
+    let mut buf = [0u8; 64];
+    let n = protocol::voice::encode_bind(&current.voice_token, &mut buf);
+    let (outcome, _) = deliver(&mut s, previous.addr, &buf[..n], NOW);
+    assert_eq!(outcome, Outcome::Replied);
+    assert_eq!(s.session(previous.id).unwrap().addr, None);
+    assert_eq!(s.session(current.id).unwrap().addr, Some(previous.addr));
+
+    s.close_session(previous.id);
+    assert_eq!(s.session_by_addr(&previous.addr), Some(current.id));
+}
+
+#[test]
 fn an_unknown_bind_token_gets_no_reply() {
     let mut s = server();
     let _ = join(&mut s, "alice", "alice-pw", 1);

@@ -46,7 +46,7 @@ pub const USAGE: &str = r"HushSquad 服务器
   hushsquad-server adduser <用户名>       加账号（会问两遍密码）
   hushsquad-server passwd <用户名>        改密码
   hushsquad-server del <用户名>           删账号
-  hushsquad-server promote <用户名>       把服主位给这个账号（换人 / 服主号丢了时用）
+  hushsquad-server promote <用户名>       离线恢复服主（停服后执行，下一次启动生效）
   hushsquad-server ls                     列出账号（含权限）
   hushsquad-server channels               列出频道树
   hushsquad-server cert                   重新生成自签证书

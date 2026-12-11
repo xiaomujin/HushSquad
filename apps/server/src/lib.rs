@@ -23,6 +23,7 @@ pub mod auth;
 pub mod cert;
 pub mod config;
 pub mod control;
+mod control_worker;
 pub mod voice;
 
 use std::sync::Arc;
@@ -53,12 +54,7 @@ pub struct Shared {
     /// 服务器核心。
     pub server: Mutex<Server>,
     /// 每个在线会话的控制面出站队列。连接线程从这里取要推给它的消息。
-    pub outbox: Mutex<
-        std::collections::BTreeMap<
-            server_core::SessionId,
-            tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-        >,
-    >,
+    pub outbox: Mutex<std::collections::BTreeMap<server_core::SessionId, control::Outbox>>,
     /// 语音面地址，写进 ServerHello。
     pub voice_host: String,
     /// 语音面端口。
@@ -199,32 +195,37 @@ fn promote(config: &Config, name: &str) -> Result<(), String> {
     use server_core::perms;
     let auth = open_store(config)?;
     let store = auth.inner();
-    let Some(target) = store
-        .with_store(|store| store.find(name))
-        .map_err(|e| e.to_string())?
-    else {
-        return Err(format!("没有 {name} 这个账号"));
-    };
+    let rows = store
+        .with_store(|store| store.list())
+        .map_err(|e| e.to_string())?;
+    let target = rows
+        .iter()
+        .find(|row| row.username == name)
+        .ok_or_else(|| format!("没有 {name} 这个账号"))?;
     if target.anonymous {
         return Err(format!(
             "{name} 是匿名账号（只能用设备号登录），服主位不能给它"
         ));
     }
-    // 先把旧的服主位清掉：服主唯一。
-    for row in store
-        .with_store(|store| store.list())
-        .map_err(|e| e.to_string())?
-    {
-        if row.user_id != target.user_id && row.perms & perms::OWNER != 0 {
-            store
-                .with_store(|store| store.set_perms(row.user_id, row.perms & !perms::OWNER))
-                .map_err(|e| e.to_string())?;
-            println!("{} 不再是服主（降为管理员）", row.username);
-        }
-    }
-    store
-        .with_store(|store| store.set_perms(target.user_id, perms::OWNER_ROLE))
+    let previous: Vec<_> = rows
+        .iter()
+        .filter(|row| row.user_id != target.user_id && row.perms & perms::OWNER != 0)
+        .collect();
+    let mut changes: Vec<_> = previous
+        .iter()
+        .map(|row| (row.user_id, row.perms & !perms::OWNER))
+        .collect();
+    changes.push((target.user_id, perms::OWNER_ROLE));
+    let expected: Vec<_> = rows.iter().map(|row| (row.user_id, row.perms)).collect();
+    let committed = store
+        .with_store(|store| store.set_perms_batch(&expected, &changes))
         .map_err(|e| e.to_string())?;
+    if !committed {
+        return Err("账号权限已变化，请重新执行 promote".to_owned());
+    }
+    for row in previous {
+        println!("{} 不再是服主（降为管理员）", row.username);
+    }
     println!("{name} 现在是这个服务器的服主");
     Ok(())
 }
@@ -466,7 +467,7 @@ async fn metrics_loop(shared: Arc<Shared>, control: tokio::task::JoinHandle<()>)
                 let reaped = {
                     let mut server = shared.server.lock().expect("锁没中毒");
                     let reaped = server.sweep_idle(now_ms());
-                    control::enqueue_actions(&shared, server.take_close_actions());
+                    control::enqueue_actions(&shared, &mut server, Vec::new());
                     reaped
                 };
                 if reaped > 0 {

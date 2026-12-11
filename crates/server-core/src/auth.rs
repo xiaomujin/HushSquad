@@ -69,7 +69,9 @@ pub enum AuthError {
     AnonymousDisabled,
     /// 匿名账号数已达上限。
     TooManyAnonymous,
-    /// 服务器内部错误（哈希串坏了）。
+    /// 管理操作校验后，库里的账号或权限快照发生了变化。
+    Conflict,
+    /// 服务器内部错误（哈希串坏了等）。
     Internal,
 }
 
@@ -82,6 +84,7 @@ impl core::fmt::Display for AuthError {
             Self::Unsupported => "unsupported method",
             Self::AnonymousDisabled => "anonymous login is disabled",
             Self::TooManyAnonymous => "too many anonymous accounts",
+            Self::Conflict => "account permissions changed, retry after refreshing",
             Self::Internal => "internal",
         };
         f.write_str(s)
@@ -121,8 +124,13 @@ pub trait UserAdmin: core::fmt::Debug + Send + Sync {
     /// 列出全部账号（含离线的）。
     fn list_users(&self) -> Result<Vec<UserEntry>, AuthError>;
 
-    /// 写一个账号的权限位图。
-    fn set_perms(&self, user_id: UserId, perms: u64) -> Result<(), AuthError>;
+    /// 权限快照未变时，在一个事务里应用整批变更。
+    /// `expected` 包含校验时列出的所有账号与权限，顺序任意。快照过时返回 [`AuthError::Conflict`]。
+    fn set_perms_batch(
+        &self,
+        expected: &[(UserId, u64)],
+        changes: &[(UserId, u64)],
+    ) -> Result<(), AuthError>;
 }
 
 /// 一条用户记录。

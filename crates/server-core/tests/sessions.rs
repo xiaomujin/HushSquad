@@ -80,6 +80,27 @@ fn a_voice_packet_keeps_the_session_alive() {
 }
 
 #[test]
+fn channel_peers_requires_matching_session_and_membership() {
+    let mut server = common::server();
+    let lobby = server.add_channel(0, "大厅");
+    let other = server.add_channel(0, "小队");
+    let alice = common::connect(&mut server, "alice", "alice-pw", 1);
+    let bob = common::connect(&mut server, "bob", "bob-pw", 2);
+    common::join_channel(&mut server, alice.id, lobby);
+    common::join_channel(&mut server, bob.id, other);
+
+    // 模拟残留成员索引，只检查内部选人规则。
+    server.channel_mut(lobby).unwrap().members.insert(2);
+    assert!(server.channel_peers(alice.id).is_empty());
+    common::join_channel(&mut server, bob.id, lobby);
+    assert_eq!(server.channel_peers(alice.id), vec![bob.id]);
+
+    server.channel_mut(lobby).unwrap().members.remove(&1);
+    assert!(server.channel_peers(alice.id).is_empty());
+    assert!(server.channel_peers(bob.id).is_empty());
+}
+
+#[test]
 fn reaping_one_session_leaves_the_others_alone() {
     let mut server = common::server();
     let alice = join(&mut server, "alice", "alice-pw", 1);

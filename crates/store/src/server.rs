@@ -174,6 +174,43 @@ impl ServerStore {
         Ok(changed > 0)
     }
 
+    /// 按校验时的完整账号权限快照，在一个事务里应用权限更新。
+    /// 快照与库中账号或权限不符时返回 `Ok(false)`，由调用方重新读取并校验。
+    pub fn set_perms_batch(
+        &mut self,
+        expected: &[(i64, u64)],
+        changes: &[(i64, u64)],
+    ) -> Result<bool, StoreError> {
+        let mut expected = expected.to_vec();
+        expected.sort_unstable_by_key(|&(id, _)| id);
+
+        // 先取得写事务，再读取当前权限，避免其他连接在比较与写入之间变更状态。
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut query = tx.prepare("SELECT user_id, perms FROM users ORDER BY user_id")?;
+            let current = query
+                .query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)))?
+                .collect::<Result<Vec<(i64, u64)>, _>>()?;
+            if current != expected {
+                return Ok(false);
+            }
+        }
+        {
+            let mut update = tx.prepare("UPDATE users SET perms = ?2 WHERE user_id = ?1")?;
+            for &(user_id, perms) in changes {
+                if update.execute(params![user_id, perms as i64])? != 1 {
+                    return Err(StoreError::Schema(format!(
+                        "更新权限时找不到账号 {user_id}"
+                    )));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// 有没有哪个账号带 `mask` 里的任意一位。
     ///
     /// 「服务器有没有服主」就靠它判：没有就自动提一个，否则整台机器没人能管。
@@ -307,6 +344,47 @@ mod tests {
         s.add_user("alice", "h1", 1).expect("建号");
         assert!(s.add_user("alice", "h2", 1).is_err(), "重名必须报错");
         assert_eq!(s.find("alice").unwrap().unwrap().password_hash, "h1");
+    }
+
+    #[test]
+    fn permission_updates_reject_stale_snapshots() {
+        let mut s = store();
+        let alice = s.add_user("alice", "h", 511).unwrap();
+        let bob = s.add_user("bob", "h", 255).unwrap();
+        let initial = [(bob, 255), (alice, 511)];
+        let transfer = [(alice, 255), (bob, 511)];
+
+        assert!(s.set_perms_batch(&initial, &transfer).unwrap());
+        assert!(!s.set_perms_batch(&initial, &[(alice, 1)]).unwrap());
+
+        s.add_user("carol", "h", 1).unwrap();
+        assert!(!s.set_perms_batch(&transfer, &[(bob, 1)]).unwrap());
+        assert_eq!(s.find("alice").unwrap().unwrap().perms, 255);
+        assert_eq!(s.find("bob").unwrap().unwrap().perms, 511);
+    }
+
+    #[test]
+    fn permission_batch_rolls_back_on_a_later_sqlite_failure() {
+        let mut s = store();
+        let alice = s.add_user("alice", "h", 511).unwrap();
+        let bob = s.add_user("bob", "h", 255).unwrap();
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_second_permission_update BEFORE UPDATE OF perms ON users
+                 WHEN OLD.username = 'bob' BEGIN
+                     SELECT CASE WHEN (SELECT perms FROM users WHERE username = 'alice') <> 255
+                         THEN RAISE(ABORT, 'first update has not run') END;
+                     SELECT RAISE(ABORT, 'forced second update failure');
+                 END;",
+            )
+            .unwrap();
+
+        let error = s
+            .set_perms_batch(&[(alice, 511), (bob, 255)], &[(alice, 255), (bob, 511)])
+            .unwrap_err();
+        assert!(error.to_string().contains("forced second update failure"));
+        assert_eq!(s.find("alice").unwrap().unwrap().perms, 511);
+        assert_eq!(s.find("bob").unwrap().unwrap().perms, 255);
     }
 
     #[test]

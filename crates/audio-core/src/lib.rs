@@ -35,7 +35,9 @@ pub use chain::{Chain, ChainBuildError, ChainDesc, ChainParseError, StageKind};
 pub use codec::{AudioCodec, CodecError, MAX_PACKET_BYTES, OpusCodec, OpusConfig};
 pub use drift::{DriftConfig, DriftControl, DriftStats, PullPlan};
 pub use gate::{GateConfig, GateStep, TxGate, VoiceMode, peak_db};
-pub use mix::{MAX_TRACKS, MixControl, MixError, MixStats, Mixer, TrackSource};
+pub use mix::{
+    MAX_TRACKS, MixControl, MixError, MixStats, Mixer, TrackControl, TrackSettings, TrackSource,
+};
 pub use stages::{Agc2, Crossfade, Highpass, Rnn, StageWorker, WorkerStage, WorkerStatsSnapshot};
 
 /// 内部统一采样率：48 kHz（技术设计 §6.1）。
