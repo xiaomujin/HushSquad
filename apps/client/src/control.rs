@@ -114,6 +114,53 @@ pub fn client_config(trust: &Trust) -> Result<Arc<rustls::ClientConfig>, String>
     Ok(Arc::new(config))
 }
 
+/// 连接时检测到的证书指纹变化。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CertificateChange {
+    /// 记录信任使用的服务器地址。
+    pub addr: String,
+    /// 上次信任的指纹。
+    pub known: [u8; 32],
+    /// 此次握手看到的指纹。
+    pub observed: [u8; 32],
+}
+
+impl std::fmt::Display for CertificateChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "证书指纹变了：上次是 {}，这次是 {}。",
+            format_fingerprint(&self.known),
+            format_fingerprint(&self.observed)
+        )
+    }
+}
+
+impl std::error::Error for CertificateChange {}
+
+pub(crate) enum ConnectError {
+    CertificateChanged(CertificateChange),
+    Other(String),
+}
+
+impl From<String> for ConnectError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CertificateChanged(change) => write!(
+                f,
+                "{change}\n服务器换了证书？确认是你要的那台之后，用 --reset-trust 重连一次。"
+            ),
+            Self::Other(error) => f.write_str(error),
+        }
+    }
+}
+
 /// 连上控制面并完成 TLS 握手。
 ///
 /// 第二个返回值是**实际连上的对端地址**。语音面地址在协议里可以是空串，
@@ -125,7 +172,9 @@ pub async fn connect(
     trust: &Trust,
     server_name: &str,
 ) -> Result<(TlsStream<TcpStream>, std::net::SocketAddr), String> {
-    connect_cancellable(addr, trust, server_name, &Cancellation::default()).await
+    connect_cancellable(addr, trust, server_name, &Cancellation::default())
+        .await
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) async fn connect_cancellable(
@@ -133,7 +182,7 @@ pub(crate) async fn connect_cancellable(
     trust: &Trust,
     server_name: &str,
     cancellation: &Cancellation,
-) -> Result<(TlsStream<TcpStream>, std::net::SocketAddr), String> {
+) -> Result<(TlsStream<TcpStream>, std::net::SocketAddr), ConnectError> {
     let config = client_config(trust)?;
     let addresses: Vec<_> = tokio::time::timeout(DNS_TIMEOUT, lookup_host(addr))
         .await
@@ -154,7 +203,16 @@ pub(crate) async fn connect_cancellable(
     let stream = tokio::time::timeout(TLS_TIMEOUT, TlsConnector::from(config).connect(name, tcp))
         .await
         .map_err(|_| format!("TLS 握手超时：{addr}"))?
-        .map_err(explain_handshake)?;
+        .map_err(|error| {
+            if let Some(Error::Other(other)) = error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<Error>())
+                && let Some(change) = other.0.downcast_ref::<CertificateChange>()
+            {
+                return ConnectError::CertificateChanged(change.clone());
+            }
+            ConnectError::Other(format!("TLS 握手失败：{error}"))
+        })?;
     if let Trust::Tofu { store, host } = trust {
         let certificate = stream
             .get_ref()
@@ -171,33 +229,14 @@ pub(crate) async fn connect_cancellable(
                 .map_err(|error| format!("保存服务器指纹失败：{error}"))
         })?;
         if pinned != fingerprint {
-            return Err(explain_handshake(fingerprint_mismatch(
-                &pinned,
-                &fingerprint,
-            )));
+            return Err(ConnectError::CertificateChanged(CertificateChange {
+                addr: host.clone(),
+                known: pinned,
+                observed: fingerprint,
+            }));
         }
     }
     Ok((stream, peer))
-}
-
-fn fingerprint_mismatch(known: &[u8; 32], observed: &[u8; 32]) -> String {
-    format!(
-        "证书指纹变了：上次是 {}，这次是 {}。",
-        format_fingerprint(known),
-        format_fingerprint(observed)
-    )
-}
-
-/// 把握手错误翻成「该怎么办」。
-fn explain_handshake(error: impl std::fmt::Display) -> String {
-    let text = error.to_string();
-    if text.contains("证书指纹变了") {
-        return format!(
-            "{text}\n\
-             服务器换了证书？确认是你要的那台之后，用 --reset-trust 重连一次。"
-        );
-    }
-    format!("TLS 握手失败：{text}")
 }
 
 /// 从 TLS 导出器取 64 字节，供 HKDF 派生语音密钥。
@@ -254,9 +293,13 @@ impl ServerCertVerifier for Tofu {
             .fingerprint(&self.host)
             .map_err(|e| Error::General(e.to_string()))?
         {
-            Some(known) if known != fingerprint => {
-                Err(Error::General(fingerprint_mismatch(&known, &fingerprint)))
-            }
+            Some(known) if known != fingerprint => Err(Error::Other(rustls::OtherError(Arc::new(
+                CertificateChange {
+                    addr: self.host.clone(),
+                    known,
+                    observed: fingerprint,
+                },
+            )))),
             _ => Ok(ServerCertVerified::assertion()),
         }
     }

@@ -84,7 +84,21 @@ pub enum ClientAction {
     /// 连接关闭。
     Closed,
     /// 账号列表（管理面板用）。只有带 `ADMIN` 的会话才请求得到。
-    UserList(Vec<AccountEntry>),
+    UserList {
+        /// 原请求 ID，分页时沿用第一页的 ID。
+        request_id: u64,
+        /// 完整的账号列表。
+        entries: Vec<AccountEntry>,
+    },
+    /// 服务器通知账号权限已变更。
+    AccountPermsChanged {
+        /// 原请求 ID。0 表示广播或来自未协商回执的服务器。
+        request_id: u64,
+        /// 发生变更的账号 ID。
+        user_id: u32,
+        /// 变更后的权限位图。
+        perms: u64,
+    },
 }
 
 /// 账号列表里的一行（管理面板用）。
@@ -128,7 +142,8 @@ fn invalid_users_page(request_id: u64) -> ClientAction {
 
 #[derive(Debug)]
 struct UserPages {
-    request_id: u64,
+    list_request_id: u64,
+    page_request_id: u64,
     after: u32,
     entries: Vec<AccountEntry>,
 }
@@ -257,7 +272,8 @@ impl Client {
                 | caps::DTX
                 | caps::STATS
                 | caps::CONTROL_PAGING
-                | caps::CHANNEL_EDIT_RESULTS,
+                | caps::CHANNEL_EDIT_RESULTS
+                | caps::ACCOUNT_PERM_RESULTS,
             agreed_caps: 0,
             user_pages: None,
             has_channel_snapshot: false,
@@ -293,6 +309,12 @@ impl Client {
     #[must_use]
     pub const fn supports_channel_edit_results(&self) -> bool {
         self.agreed_caps & caps::CHANNEL_EDIT_RESULTS != 0
+    }
+
+    /// 服务器是否会逐请求确认账号权限修改。
+    #[must_use]
+    pub const fn supports_account_perm_results(&self) -> bool {
+        self.agreed_caps & caps::ACCOUNT_PERM_RESULTS != 0
     }
 
     /// 服务器分配的会话 id。
@@ -460,10 +482,15 @@ impl Client {
     /// 请求账号列表（需要 `ADMIN`）。
     pub fn list_users(&mut self) -> ClientAction {
         self.user_pages = None;
-        if self.agreed_caps & caps::CONTROL_PAGING != 0 {
-            return self.request_users_page(0, Vec::new());
-        }
         let request_id = self.next_request_id();
+        if self.agreed_caps & caps::CONTROL_PAGING != 0 {
+            return self.request_users_page(UserPages {
+                list_request_id: request_id,
+                page_request_id: request_id,
+                after: 0,
+                entries: Vec::new(),
+            });
+        }
         ClientAction::Send(ControlMessage {
             protocol: PROTOCOL_VERSION,
             request_id,
@@ -471,20 +498,16 @@ impl Client {
         })
     }
 
-    fn request_users_page(&mut self, after: u32, entries: Vec<AccountEntry>) -> ClientAction {
-        let request_id = self.next_request_id();
-        self.user_pages = Some(UserPages {
-            request_id,
-            after,
-            entries,
-        });
-        ClientAction::Send(ControlMessage {
+    fn request_users_page(&mut self, pending: UserPages) -> ClientAction {
+        let message = ControlMessage {
             protocol: PROTOCOL_VERSION,
-            request_id,
+            request_id: pending.page_request_id,
             kind: Some(Kind::ListUsersPage(pb::ListUsersPage {
-                after_user_id: after,
+                after_user_id: pending.after,
             })),
-        })
+        };
+        self.user_pages = Some(pending);
+        ClientAction::Send(message)
     }
 
     fn receive_users_page(
@@ -495,7 +518,7 @@ impl Client {
         if !self
             .user_pages
             .as_ref()
-            .is_some_and(|pending| pending.request_id == request_id)
+            .is_some_and(|pending| pending.page_request_id == request_id)
         {
             return None;
         }
@@ -503,17 +526,22 @@ impl Client {
         let mut last = pending.after;
         for entry in page.users {
             if entry.user_id <= last {
-                return Some(invalid_users_page(request_id));
+                return Some(invalid_users_page(pending.list_request_id));
             }
             last = entry.user_id;
             pending.entries.push(entry.into());
         }
         match page.next_after_user_id {
-            0 => Some(ClientAction::UserList(pending.entries)),
+            0 => Some(ClientAction::UserList {
+                request_id: pending.list_request_id,
+                entries: pending.entries,
+            }),
             next if next == last && next > pending.after => {
-                Some(self.request_users_page(next, pending.entries))
+                pending.after = next;
+                pending.page_request_id = self.next_request_id();
+                Some(self.request_users_page(pending))
             }
-            _ => Some(invalid_users_page(request_id)),
+            _ => Some(invalid_users_page(pending.list_request_id)),
         }
     }
 
@@ -706,20 +734,27 @@ impl Client {
                     request_id: msg.request_id,
                 });
             }
+            Some(Kind::PermsChanged(changed)) => {
+                actions.push(ClientAction::AccountPermsChanged {
+                    request_id: msg.request_id,
+                    user_id: changed.user_id,
+                    perms: changed.perms,
+                });
+            }
             Some(Kind::Error(err)) => {
-                if err.fatal
-                    || self
-                        .user_pages
-                        .as_ref()
-                        .is_some_and(|pending| pending.request_id == msg.request_id)
-                {
+                let account_request = self
+                    .user_pages
+                    .as_ref()
+                    .filter(|pending| pending.page_request_id == msg.request_id)
+                    .map(|pending| pending.list_request_id);
+                if err.fatal || account_request.is_some() {
                     self.user_pages = None;
                 }
                 if err.fatal {
                     self.state = ClientState::Closed;
                 }
                 actions.push(ClientAction::ServerError {
-                    request_id: msg.request_id,
+                    request_id: account_request.unwrap_or(msg.request_id),
                     code: err.code,
                     message: err.message,
                     fatal: err.fatal,
@@ -733,9 +768,10 @@ impl Client {
                 let _ = pong.ts_us;
             }
             Some(Kind::UserList(list)) if self.agreed_caps & caps::CONTROL_PAGING == 0 => {
-                actions.push(ClientAction::UserList(
-                    list.users.into_iter().map(AccountEntry::from).collect(),
-                ));
+                actions.push(ClientAction::UserList {
+                    request_id: msg.request_id,
+                    entries: list.users.into_iter().map(AccountEntry::from).collect(),
+                });
             }
             Some(Kind::UserListPage(page)) => {
                 actions.extend(self.receive_users_page(msg.request_id, page));

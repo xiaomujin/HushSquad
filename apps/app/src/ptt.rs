@@ -30,7 +30,7 @@
 //!    所以松开最多晚 50 ms 才到 —— 对按住说话是听不出来的尾巴，但要写进文档，
 //!    免得有人拿它去量延迟。
 
-use std::{str::FromStr, sync::Arc};
+use std::{str::FromStr, sync::Arc, sync::atomic::Ordering};
 
 use hushsquad_client::VoiceMode;
 use tauri::{AppHandle, Manager, Runtime};
@@ -180,9 +180,10 @@ pub(crate) fn unregister_locked<R: Runtime>(
 
 /// 已持有 `ptt_operation` 的调用方用它完成换键。
 pub(crate) fn sync_locked<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> Result<(), String> {
-    let wanted = (state.voice_mode() == VoiceMode::Ptt)
-        .then(|| state.ptt_input())
-        .flatten();
+    let wanted = (state.voice_mode() == VoiceMode::Ptt
+        && !state.ptt_capturing.load(Ordering::Acquire))
+    .then(|| state.ptt_input())
+    .flatten();
     let Some(input) = wanted else {
         return unregister_locked(app, state);
     };

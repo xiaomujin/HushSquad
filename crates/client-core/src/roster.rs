@@ -236,7 +236,7 @@ impl Roster {
             }
             Some(Kind::PermsChanged(changed)) => {
                 if changed.user_id != self.self_user_id {
-                    // v1 只收自己的权限变更（服务器不会广播别人的）。
+                    // 这里只保存自己的权限。账号管理层从 ClientAction 接收其他账号的变更。
                     return false;
                 }
                 self.self_perms = changed.perms;

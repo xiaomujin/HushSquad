@@ -355,13 +355,18 @@ pub enum Command {
         reason: String,
     },
     /// 请求账号列表（需要 `ADMIN`）。
-    ListUsers,
+    ListUsers {
+        /// 查询结果，全量列表通过 Host 通知。
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
     /// 改某个账号的权限位（需要 `ADMIN`）。
     SetUserPerms {
         /// 账号 id。
         user_id: u32,
         /// 新的权限位图。
         perms: u64,
+        /// 这次服务端提交的结果。
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     /// 等待服务器确认的频道编辑。
     ChannelEdit {
@@ -488,6 +493,8 @@ pub trait Host: Send {
     fn net(&self, net: &NetView);
     /// 账号列表（只在管理面板请求之后来一次）。
     fn accounts(&self, accounts: &[AccountView]);
+    /// 已提交的账号权限变更。
+    fn account_permissions(&self, _user_id: u32, _perms: u64) {}
     /// 一条**非致命**的提示（服务器拒绝了一次操作、请求超时）。
     ///
     /// 与 `Phase::Error` 分开：`Error` 表示会话没了，这里表示「这件事没做成，但还能继续用」。
@@ -501,6 +508,8 @@ pub trait Host: Send {
     fn ptt_state(&self) -> Option<PttState> {
         None
     }
+    /// 连接因服务器证书更换而终止。外壳可展示固定的地址和两份指纹。
+    fn certificate_changed(&self, _change: &crate::control::CertificateChange) {}
     /// 服务器明确终止这次逻辑连接，因此外壳不应自动重连。
     fn terminal_error(&self, _message: &str) {}
     /// 取一条待执行指令。

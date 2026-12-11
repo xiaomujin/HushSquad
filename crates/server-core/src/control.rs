@@ -159,7 +159,13 @@ enum CompletedWork {
         pb::SetUserPerms,
         Result<Vec<UserEntry>, AuthError>,
     ),
-    CommitPerms(SessionId, u64, Vec<(UserId, u64)>, Result<(), AuthError>),
+    CommitPerms {
+        session_id: SessionId,
+        request_id: u64,
+        target: UserId,
+        changes: Vec<(UserId, u64)>,
+        result: Result<(), AuthError>,
+    },
     SaveChannels(SessionId, u64, Result<(), String>),
 }
 
@@ -302,8 +308,14 @@ impl Server {
             CompletedWork::CheckPerms(id, request, change, result) => {
                 self.prepare_perms_commit(id, request, change, result)
             }
-            CompletedWork::CommitPerms(id, request, changes, result) => self
-                .finish_perms_commit(id, request, changes, result)
+            CompletedWork::CommitPerms {
+                session_id,
+                request_id,
+                target,
+                changes,
+                result,
+            } => self
+                .finish_perms_commit(session_id, request_id, target, changes, result)
                 .into(),
             CompletedWork::SaveChannels(id, request, result) => {
                 if !self.session(id).is_some_and(Session::is_ready) {
@@ -368,8 +380,12 @@ impl Server {
         }
 
         // 能力位取交集：双方都置位才启用。
-        let server_caps =
-            caps::RED | caps::DTX | caps::STATS | caps::CONTROL_PAGING | caps::CHANNEL_EDIT_RESULTS;
+        let server_caps = caps::RED
+            | caps::DTX
+            | caps::STATS
+            | caps::CONTROL_PAGING
+            | caps::CHANNEL_EDIT_RESULTS
+            | caps::ACCOUNT_PERM_RESULTS;
         let agreed = hello.caps & server_caps;
 
         let (session_id_u64, sender_id, voice_token, key_epoch, channel_epoch) = {
@@ -1301,7 +1317,13 @@ impl Server {
             actions: Vec::new(),
             job: Some(ControlJob::new(move || {
                 let result = admin.set_perms_batch(&expected, &changes);
-                CompletedWork::CommitPerms(session_id, request_id, changes, result)
+                CompletedWork::CommitPerms {
+                    session_id,
+                    request_id,
+                    target: req.user_id,
+                    changes,
+                    result,
+                }
             })),
         }
     }
@@ -1310,6 +1332,7 @@ impl Server {
         &mut self,
         session_id: SessionId,
         request_id: u64,
+        target: UserId,
         changes: Vec<(UserId, u64)>,
         result: Result<(), AuthError>,
     ) -> Vec<Action> {
@@ -1333,27 +1356,39 @@ impl Server {
                 session.perms = *perms;
             }
         }
+        let requester_expects_receipt = self.session(session_id).is_some_and(|session| {
+            session.is_ready() && session.caps & caps::ACCOUNT_PERM_RESULTS != 0
+        });
         let admins = self.admin_sessions();
         let mut actions = Vec::new();
-        for (user_id, new_perms) in &changes {
-            self.emit(crate::Event::PermsChanged { user_id: *user_id });
-            // 只发给本人和事务完成后的管理员。
+        for (user_id, new_perms) in changes {
+            self.emit(crate::Event::PermsChanged { user_id });
             let mut recipients = admins.clone();
             recipients.extend(
                 self.sessions_ready()
-                    .filter(|s| s.user_id == *user_id)
+                    .filter(|s| s.user_id == user_id)
                     .map(|s| s.id),
             );
+            // 请求者即使在提交后失去管理员权限，也要收到目标账号的回执。
+            let confirm_target = requester_expects_receipt && user_id == target;
+            if confirm_target {
+                recipients.push(session_id);
+            }
             recipients.sort_unstable();
             recipients.dedup();
             for to in recipients {
+                let reply_id = if confirm_target && to == session_id {
+                    request_id
+                } else {
+                    0
+                };
                 actions.push(Action::send(
                     to,
                     envelope(
-                        0,
+                        reply_id,
                         Kind::PermsChanged(pb::PermsChanged {
-                            user_id: *user_id,
-                            perms: *new_perms,
+                            user_id,
+                            perms: new_perms,
                         }),
                     ),
                 ));

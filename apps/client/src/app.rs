@@ -42,13 +42,14 @@ use projection::{channel_views, member_views};
 use tx::{Source, TxPath};
 
 use crate::Cancellation;
+use crate::account_requests::AccountRequests;
 use crate::audio::{Capture, LevelMeter, Playout};
 use crate::channel_edit::PendingChannelEdits;
 use crate::config::{Config, FRAME_MS};
 use crate::control::{self, Trust};
 use crate::host::{
-    AccountView, AudioFaultView, AudioView, Command, Host, LocalSettings, MetersView, NetView,
-    Phase, PttState, StateView,
+    AudioFaultView, AudioView, Command, Host, LocalSettings, MetersView, NetView, Phase, PttState,
+    StateView,
 };
 use crate::receive_track::ReceiveTrack;
 
@@ -411,6 +412,7 @@ pub struct App<'a> {
     chain_ms: f32,
     channel_join: ChannelJoin,
     channel_edits: PendingChannelEdits,
+    account_requests: AccountRequests,
     list_pages: ListPages,
     /// 外壳要求断开。
     quit: bool,
@@ -610,7 +612,17 @@ async fn run_inner(
     };
     // control_peer 是握手实际用到的地址，语音面地址为空时要复用它（见下面第 3 步）。
     let (mut control, control_peer) =
-        control::connect_cancellable(&cfg.server, &trust, cfg.server_name(), cancellation).await?;
+        control::connect_cancellable(&cfg.server, &trust, cfg.server_name(), cancellation)
+            .await
+            .map_err(|error| {
+                if let control::ConnectError::CertificateChanged(change) = &error
+                    && let Some(host) = host
+                {
+                    host.certificate_changed(change);
+                    host.terminal_error("服务器证书已变化，请核对指纹后重连。");
+                }
+                error.to_string()
+            })?;
     if cfg.insecure {
         eprintln!("警告：--insecure 已关闭证书校验。只在本机/内网联调用，中间人可以冒充服务器。");
     }
@@ -807,6 +819,7 @@ async fn run_inner(
         chain_ms,
         channel_join: ChannelJoin::default(),
         channel_edits: PendingChannelEdits::default(),
+        account_requests: AccountRequests::default(),
         list_pages: ListPages::default(),
         quit: false,
         peers: BTreeMap::new(),
@@ -830,7 +843,6 @@ async fn run_inner(
         max_late_ms: 0,
     };
 
-    app.publish_state();
     let outcome = app.drive(control, udp).await;
     app.report();
     // 报告打印给人看，`Summary` 交给测试与工具断言。失败时也要把汇总带出去，
@@ -842,6 +854,11 @@ impl<'a> App<'a> {
     /// 事件循环。
     async fn drive(&mut self, control: TlsStream<TcpStream>, udp: UdpSocket) -> Result<(), String> {
         let (mut reader, mut writer) = tokio::io::split(control);
+        // 握手期间也可以改隐私状态。先采样并应用，再处理首个媒体帧或公布会话已就绪。
+        if let Some(settings) = self.host.and_then(Host::local_settings) {
+            self.apply_local(settings, &mut writer).await?;
+        }
+        self.publish_state();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
             let mut buf = vec![0u8; CONTROL_BUF];
@@ -1016,20 +1033,8 @@ impl<'a> App<'a> {
             if self.channel_edits.resolve(action) {
                 continue;
             }
-            if let ClientAction::UserList(entries) = action
-                && let Some(host) = self.host
-            {
-                let views: Vec<AccountView> = entries
-                    .iter()
-                    .map(|entry| AccountView {
-                        user_id: entry.user_id,
-                        name: entry.username.clone(),
-                        perms: entry.perms,
-                        anonymous: entry.anonymous,
-                        online: entry.online,
-                    })
-                    .collect();
-                host.accounts(&views);
+            if self.account_requests.resolve(action, self.host) {
+                continue;
             }
             // 非致命的服务器错误（拒绝了一次操作）：界面上要看得见，否则用户只会觉得
             // 「点了没反应」。致命的那些由 `write_actions` 转成会话结束。
@@ -1298,15 +1303,26 @@ impl<'a> App<'a> {
                     let action = self.client.kick_user(user_id, &reason);
                     write_actions(writer, vec![action]).await?;
                 }
-                Command::ListUsers => {
-                    self.list_pages.pending = None;
-                    let action = self.client.list_users();
-                    write_actions(writer, vec![action]).await?;
-                    self.list_pages.mark_sent(Instant::now());
+                Command::ListUsers { reply } => {
+                    if let Some(action) = self.account_requests.list(&mut self.client, reply) {
+                        self.list_pages.pending = None;
+                        write_actions(writer, vec![action]).await?;
+                        self.list_pages.mark_sent(Instant::now());
+                    }
                 }
-                Command::SetUserPerms { user_id, perms } => {
-                    let action = self.client.set_user_perms(user_id, perms);
-                    write_actions(writer, vec![action]).await?;
+                Command::SetUserPerms {
+                    user_id,
+                    perms,
+                    reply,
+                } => {
+                    if let Some(action) = self.account_requests.set_permissions(
+                        &mut self.client,
+                        user_id,
+                        perms,
+                        reply,
+                    ) {
+                        write_actions(writer, vec![action]).await?;
+                    }
                 }
                 Command::ChannelEdit { edit, reply } => {
                     if let Some(action) = self.channel_edits.submit(&mut self.client, edit, reply) {
@@ -1862,7 +1878,7 @@ where
             | ClientAction::JoinConfirmed { .. }
             | ClientAction::ChannelEditConfirmed { .. } => {}
             // 账号列表：`on_control` 已经推给外壳了，这一层只管 TLS。
-            ClientAction::UserList(_) => {}
+            ClientAction::UserList { .. } | ClientAction::AccountPermsChanged { .. } => {}
             // 绑定由 `run` 显式做（它要发 UDP，而这里只碰 TLS）。
             ClientAction::BindVoice { .. } => {}
         }
@@ -1949,7 +1965,8 @@ where
                 | ClientAction::JoinConfirmed { .. }
                 | ClientAction::ChannelEditConfirmed { .. }
                 | ClientAction::BindVoice { .. }
-                | ClientAction::UserList(_) => {}
+                | ClientAction::UserList { .. }
+                | ClientAction::AccountPermsChanged { .. } => {}
             }
         }
     }
@@ -2123,7 +2140,7 @@ mod tests {
             fn state(&self, _state: &StateView) {}
             fn meters(&self, _meters: &MetersView) {}
             fn net(&self, _net: &NetView) {}
-            fn accounts(&self, _accounts: &[AccountView]) {}
+            fn accounts(&self, _accounts: &[crate::host::AccountView]) {}
             fn terminal_error(&self, message: &str) {
                 self.0.lock().unwrap().push(message.to_owned());
             }

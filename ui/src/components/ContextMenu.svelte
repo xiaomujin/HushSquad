@@ -1,41 +1,86 @@
 <script lang="ts">
+  import { app } from '../lib/state.svelte';
   import { menu } from '../lib/menu.svelte';
 
-  // Esc 关菜单：菜单挡住半个屏幕时，用户第一反应是按键。
+  let panel = $state<HTMLElement>();
+  const edge = 8;
+
+  $effect(() => {
+    const element = panel;
+    if (!element || !menu.open) return;
+    const { x, y } = menu;
+    const place = () => {
+      const { width, height } = element.getBoundingClientRect();
+      element.style.left = `${Math.max(edge, Math.min(x, window.innerWidth - width - edge))}px`;
+      element.style.top = `${Math.max(edge, Math.min(y, window.innerHeight - height - edge))}px`;
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(element);
+    window.addEventListener('resize', place);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', place);
+    };
+  });
+
+  $effect(() => {
+    if (!panel || !menu.open) return;
+    (panel.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])') ?? panel).focus({ preventScroll: true });
+  });
+
   function onkey(event: KeyboardEvent): void {
-    if (event.key === 'Escape') menu.close();
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      menu.close();
+      return;
+    }
+    if (event.key === 'Tab') {
+      menu.close();
+      return;
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const items = [...(panel?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])];
+    if (items.length === 0) return;
+    event.preventDefault();
+    const current = items.findIndex((item) => item === document.activeElement);
+    let next: number;
+    if (event.key === 'Home' || (current < 0 && event.key === 'ArrowDown')) next = 0;
+    else if (event.key === 'End' || current < 0) next = items.length - 1;
+    else next = (current + items.length + (event.key === 'ArrowDown' ? 1 : -1)) % items.length;
+    items[next].focus();
   }
 </script>
 
-<svelte:window onkeydown={onkey} />
-
 {#if menu.open}
-  <!-- 透明遮罩：点空白处关菜单。右键也关（避免叠两层）。 -->
   <button
     class="ctx-scrim"
     aria-label="关闭菜单"
+    tabindex="-1"
     onclick={() => menu.close()}
     oncontextmenu={(event) => {
       event.preventDefault();
       menu.close();
     }}
   ></button>
-  <div class="ctx" style="left:{menu.x}px; top:{menu.y}px" role="menu" tabindex="-1">
+  <div class="ctx" role="menu" aria-label="操作" tabindex="-1" bind:this={panel} onkeydown={onkey}>
     {#each menu.items as item, index (index)}
       {#if item.separator}
-        <div class="ctx-sep"></div>
+        <div class="ctx-sep" role="separator"></div>
       {:else}
         <button
           class="ctx-item"
           class:off={item.enabled === false}
           class:danger={item.danger}
           role="menuitem"
-          disabled={item.enabled === false}
-          title={item.enabled === false ? (item.hint ?? '') : ''}
+          tabindex="-1"
+          aria-disabled={item.enabled === false}
           onclick={() => {
             if (item.enabled === false) return;
             menu.close();
-            item.run?.();
+            const run = item.run;
+            if (run) void Promise.resolve().then(() => run()).catch((error) => app.notify(String(error)));
           }}
         >
           {item.label}
@@ -47,3 +92,16 @@
     {/each}
   </div>
 {/if}
+
+<style>
+  .ctx {
+    max-inline-size: calc(100% - 16px);
+    max-block-size: calc(100dvh - 16px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .ctx-item, .ctx-sep { flex: 0 0 auto; }
+  .ctx-item { overflow-wrap: anywhere; }
+  .ctx-item.off:hover { background: transparent; }
+  .ctx-item:focus-visible { outline: 1px solid var(--drop); outline-offset: -1px; }
+</style>

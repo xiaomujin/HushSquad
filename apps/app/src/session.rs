@@ -112,6 +112,15 @@ pub enum Event {
         /// 全部账号（含离线的）。
         accounts: Vec<AccountView>,
     },
+    /// 已提交的单个账号权限变更。
+    AccountPermissions {
+        /// 发生变化的账号。
+        user_id: u32,
+        /// 服务端实际提交的权限。
+        perms: u64,
+    },
+    /// 连接被证书变更阻止。
+    CertificateChanged(hushsquad_client::control::CertificateChange),
     /// 一条非致命提示（服务器拒绝了一次操作 / 请求超时）。
     ///
     /// 与 `phase = error` 分开：那条表示会话没了，这条表示「这件事没做成，还能继续用」。
@@ -274,6 +283,15 @@ impl Host for HostRef {
         });
     }
 
+    fn account_permissions(&self, user_id: u32, perms: u64) {
+        if !self.signals.stopping() {
+            let _ = self
+                .bridge
+                .events
+                .send(Event::AccountPermissions { user_id, perms });
+        }
+    }
+
     fn notice(&self, message: &str) {
         if self.signals.stopping() {
             return;
@@ -295,6 +313,15 @@ impl Host for HostRef {
 
     fn ptt_state(&self) -> Option<PttState> {
         Some(self.bridge.ptt.snapshot())
+    }
+
+    fn certificate_changed(&self, change: &hushsquad_client::control::CertificateChange) {
+        if !self.signals.stopping() {
+            let _ = self
+                .bridge
+                .events
+                .send(Event::CertificateChanged(change.clone()));
+        }
     }
 
     fn terminal_error(&self, message: &str) {

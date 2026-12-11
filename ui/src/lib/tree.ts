@@ -1,4 +1,34 @@
-import { FLAG_CONTAINER, type Channel } from './ipc';
+import { FLAG_CONTAINER, MAX_CHANNEL_USERS, type Channel } from './ipc';
+
+export function channelIsContainer(channel: Channel): boolean {
+  return (channel.flags & FLAG_CONTAINER) !== 0;
+}
+
+export function effectiveChannelCapacity(channel: Channel, defaultChannelUsers: number): number {
+  return channel.max_users === 0
+    ? Math.max(1, Math.min(defaultChannelUsers, MAX_CHANNEL_USERS))
+    : Math.min(channel.max_users, MAX_CHANNEL_USERS);
+}
+
+/** Same-room requests can reassert the user's intent during a switch without requiring an extra seat. */
+export function channelEntryBlock(channel: Channel, defaultChannelUsers: number, fromChannel: number): string {
+  if (channelIsContainer(channel)) return '分组不可加入';
+  const capacity = effectiveChannelCapacity(channel, defaultChannelUsers);
+  return channel.id !== fromChannel && channel.members >= capacity ? '频道已满' : '';
+}
+
+export function channelPaths(channels: Channel[]): { channel: Channel; path: string }[] {
+  const byId = new Map(channels.map((channel) => [channel.id, channel]));
+  return channels.map((channel) => {
+    const parts = [channel.name];
+    const seen = new Set([channel.id]);
+    for (let parent = byId.get(channel.parent); parent && !seen.has(parent.id); parent = byId.get(parent.parent)) {
+      parts.push(parent.name);
+      seen.add(parent.id);
+    }
+    return { channel, path: parts.reverse().join(' / ') };
+  });
+}
 
 export interface TreeRow {
   channel: Channel;
@@ -52,7 +82,7 @@ export function buildTree(
         hasChildren: children.length > 0,
         collapsed: isCollapsed,
         subtreeMembers: countSubtree(channel.id, byParent),
-        isContainer: (channel.flags & FLAG_CONTAINER) !== 0,
+        isContainer: channelIsContainer(channel),
       });
       if (!isCollapsed) walk(channel.id, depth + 1);
     }

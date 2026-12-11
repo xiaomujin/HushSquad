@@ -11,13 +11,18 @@
   // 自己的角色。匿名账号只有「成员」——这也顺便说明了「为什么我看不到管理菜单」。
   const roleLabel = $derived(roleOf(app.perms)?.label ?? '自定义');
 
-  let { onsettings }: { onsettings: () => void } = $props();
+  let { onsettings, ondisconnect, disconnecting }: {
+    onsettings: () => void;
+    ondisconnect: () => Promise<void>;
+    disconnecting: boolean;
+  } = $props();
 
   const chain = $derived(app.audio?.chain);
   const chainLabel = $derived(
     chain === 'none' ? '直通' : chain?.includes('dfn3') ? '高通 + DFN3' : chain?.includes('rnn') ? '高通 + RNNoise' : chain === 'highpass,agc2' ? '高通 + AGC2' : chain ?? '无采集处理链',
   );
-  const jitter = $derived(app.net ? Math.round(app.net.jitter_ms) : 0);
+  const jitter = $derived(app.net ? `${Math.round(app.net.jitter_ms)} ms` : '—');
+  const rtt = $derived(app.net && app.net.rtt_p50 > 0 ? `${app.net.rtt_p50.toFixed(1)} ms` : '—');
   const reconnecting = $derived(app.phase === 'reconnecting');
   const joining = $derived(app.phase === 'joining');
 </script>
@@ -44,10 +49,13 @@
       {#if app.audio?.input_fault || app.audio?.output_fault}
         <button class="chip warn" onclick={onsettings}>音频流失效 · 查看设置</button>
       {/if}
-      <span class="chip mono">{app.addr}</span>
+      <span class="chip mono session-address" title={app.addr}>{app.addr}</span>
     </div>
     <div class="top-right">
-      <span class="chip mono" class:dim={!app.net}>RTT {app.net ? app.net.rtt_p50.toFixed(1) : '—'} ms</span>
+      <span class="chip mono" class:dim={rtt === '—'}>RTT {rtt}</span>
+      <button class="btn" type="button" onclick={ondisconnect} disabled={disconnecting}>
+        {disconnecting ? '正在断开…' : '断开'}
+      </button>
       <button class="icon-btn" title="设置" onclick={onsettings}>⚙</button>
     </div>
   </header>
@@ -57,8 +65,7 @@
       <span class="t">与服务器的连接中断</span>
       <span class="sub">正在重连 · 你的声音现在传不出去</span>
       <div class="acts">
-        <button class="btn" onclick={() => void backend.reconnect().catch(() => {})}>立即重试</button>
-        <button class="btn" onclick={() => void backend.disconnect().catch(() => {})}>断开</button>
+        <button class="btn" disabled={disconnecting} onclick={() => void backend.reconnect().catch((error) => app.notify(String(error)))}>立即重试</button>
       </div>
     </div>
   {/if}
@@ -97,14 +104,21 @@
 
   <main class="main">
     <div class="ch-head">
-      <h1>{app.channelName || '大厅'}</h1>
+      <h1 title={app.channelName || '大厅'}>{app.channelName || '大厅'}</h1>
       <div class="meta">
         <span class="chip">{app.roomMembers.length} 人</span>
         <span class="chip">{chainLabel}</span>
         <span class="chip mono">10 ms</span>
       </div>
-      <button type="button" class="chip net" class:on={app.panelOpen} onclick={() => (app.panelOpen = !app.panelOpen)}>
-        网络 {jitter} ms {app.panelOpen ? '▾' : '▸'}
+      <button
+        type="button"
+        class="chip net"
+        class:on={app.panelOpen}
+        aria-expanded={app.panelOpen}
+        aria-controls={app.panelOpen ? 'room-network' : undefined}
+        onclick={() => (app.panelOpen = !app.panelOpen)}
+      >
+        网络 {jitter} {app.panelOpen ? '▾' : '▸'}
       </button>
       <div class="viewtoggle">
         <button class:on={app.view === 'grid'} onclick={() => (app.view = 'grid')}>网格</button>
@@ -116,7 +130,9 @@
   </main>
 
   {#if app.panelOpen}
-    <NetworkPanel />
+    <div class="network-drawer" id="room-network">
+      <NetworkPanel />
+    </div>
   {/if}
 
   <BottomBar />

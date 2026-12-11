@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import type { Channel } from '../lib/ipc';
+  import Modal from './Modal.svelte';
   import { backend } from '../lib/backend';
   import { ChannelRequest } from '../lib/channel-request';
   import { MAX_CHANNEL_USERS } from '../lib/ipc';
@@ -14,6 +16,7 @@
     channel = null,
     childCount = 0,
     memberCount = 0,
+    fallbackFocus,
     onclose,
   }: {
     mode: 'create' | 'rename' | 'limit' | 'delete';
@@ -22,6 +25,7 @@
     channel?: Channel | null;
     childCount?: number;
     memberCount?: number;
+    fallbackFocus?: () => HTMLElement | undefined;
     onclose: () => void;
   } = $props();
 
@@ -48,7 +52,6 @@
 
   let pending = $state(false);
   let failure = $state('');
-  let input = $state<HTMLInputElement | undefined>();
 
   const trimmed = $derived(name.trim());
   const nameError = $derived(
@@ -88,6 +91,23 @@
   );
 
   const goLabel = $derived(pending ? '处理中…' : mode === 'delete' ? '删除' : '确定');
+  const successLabel = $derived({ create: '频道已创建', rename: '频道已重命名', limit: '人数上限已更新', delete: '频道已删除' }[mode]);
+
+  function resultMessage(error: string): string {
+    return error === '等待频道编辑结果超时' ? `${error}，操作结果未知` : error;
+  }
+
+  function detach(): void {
+    const success = successLabel;
+    request.detach((error) => app.notify(error === undefined ? success : resultMessage(error)));
+  }
+
+  function dismiss(): void {
+    detach();
+    onclose();
+  }
+
+  onDestroy(detach);
 
   function submit(): void {
     if (!canSubmit) return;
@@ -112,48 +132,22 @@
       },
       (error) => {
         pending = false;
-        if (error === undefined) close();
-        else failure = error;
+        if (error === undefined) dismiss();
+        else failure = resultMessage(error);
       },
     );
   }
-
-  function close(): void {
-    request.cancel();
-    onclose();
-  }
-
-  // 自动聚焦：一开就能打字。`autofocus` 属性会招 a11y 警告，所以用代码聚焦。
-  $effect(() => {
-    const element = input;
-    if (!element) return;
-    element.focus();
-    if (mode === 'rename') element.select();
-  });
-
-  $effect(() => () => request.cancel());
-
-  function onkey(event: KeyboardEvent): void {
-    if (event.key !== 'Escape') return;
-    event.stopPropagation();
-    close();
-  }
 </script>
 
-<svelte:window onkeydown={onkey} />
-
-<!-- 遮罩用 `<button>` 是为了键盘可达，与右键菜单的 `.ctx-scrim` 同一个理由。 -->
-<button class="dlg-scrim" aria-label="取消" onclick={close}></button>
-
-<div class="dlg" role="dialog" aria-modal="true" aria-label={title}>
-  <div class="dlg-t">{title}</div>
+<Modal {title} {fallbackFocus} selectInitialText={mode === 'rename'} onclose={dismiss}>
 
   {#if mode === 'create' || mode === 'rename'}
     <label class="dlg-f">
       名字
       <input
         class="dlg-inp"
-        bind:this={input}
+        data-initial-focus
+        disabled={pending}
         bind:value={name}
         spellcheck="false"
         placeholder="比如 大厅"
@@ -169,7 +163,7 @@
     {/if}
     {#if mode === 'create'}
       <label class="dlg-chk">
-        <input type="checkbox" bind:checked={asContainer} />
+        <input type="checkbox" bind:checked={asContainer} disabled={pending} />
         建成分组（不可加入，只用来聚合频道）
       </label>
     {/if}
@@ -182,7 +176,8 @@
         min="0"
         max={MAX_CHANNEL_USERS}
         step="1"
-        bind:this={input}
+        data-initial-focus
+        disabled={pending}
         value={limit}
         oninput={(event) => (limit = event.currentTarget.value)}
         onkeydown={(event) => {
@@ -210,11 +205,16 @@
   {/if}
 
   {#if failure}
-    <div class="dlg-err">{failure}</div>
+    <div class="dlg-err" role="alert">{failure}</div>
+  {/if}
+  {#if pending}
+    <div class="dlg-hint" role="status">关闭后仍会继续处理，结果将另行提示。</div>
   {/if}
 
   <div class="dlg-acts">
-    <button class="btn" type="button" onclick={close}>取消</button>
+    <button class="btn" type="button" data-initial-focus={mode === 'delete' ? '' : undefined} onclick={dismiss}>
+      {pending ? '关闭' : '取消'}
+    </button>
     <button
       class="btn-primary dlg-go"
       class:danger={mode === 'delete'}
@@ -225,4 +225,4 @@
       {goLabel}
     </button>
   </div>
-</div>
+</Modal>

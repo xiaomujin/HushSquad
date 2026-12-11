@@ -460,12 +460,48 @@ fn the_certificate_is_remembered_and_a_change_is_refused() {
         store.pin_or_get(&host, &[0xAA; 32]).expect("写入测试指纹");
     }
 
-    let error = spawn_client(harness.config(&["--user", "alice", "--password", "alice-pw"], &db))
-        .join()
-        .expect("线程没 panic")
+    struct CertificateHost(std::sync::mpsc::Sender<hushsquad_client::control::CertificateChange>);
+    impl Host for CertificateHost {
+        fn state(&self, _: &StateView) {}
+        fn meters(&self, _: &MetersView) {}
+        fn net(&self, _: &NetView) {}
+        fn accounts(&self, _: &[AccountView]) {}
+        fn command(&self) -> Option<Command> {
+            None
+        }
+        fn certificate_changed(&self, change: &hushsquad_client::control::CertificateChange) {
+            self.0.send(change.clone()).unwrap();
+        }
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let config = harness.config(&["--user", "alice", "--password", "alice-pw"], &db);
+    let error = runtime
+        .block_on(hushsquad_client::run_with(
+            config,
+            Some(Box::new(CertificateHost(send))),
+        ))
         .expect_err("指纹变了必须拒绝");
     assert!(error.contains("指纹变了"), "报错要指出是证书换了：{error}");
     assert!(error.contains("--reset-trust"), "报错要给出下一步：{error}");
+    let change = receive.try_recv().expect("外壳收到结构化证书变化");
+    assert_eq!(change.addr, harness.control_addr.to_string());
+    assert_eq!(change.known, [0xAA; 32]);
+    assert_ne!(change.known, change.observed);
+    let store = store::client::ClientStore::open(&db).unwrap();
+    assert!(
+        store
+            .replace_fingerprint(&change.addr, &change.known, &change.observed)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .replace_fingerprint(&change.addr, &change.known, &[0xBB; 32])
+            .unwrap()
+    );
+    spawn_client(harness.config(&["--user", "alice", "--password", "alice-pw"], &db))
+        .join()
+        .unwrap()
+        .expect("确认的新指纹可以正常连接");
 }
 
 #[test]

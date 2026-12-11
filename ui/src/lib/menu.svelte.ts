@@ -22,19 +22,24 @@ class MenuState {
   x = $state(0);
   y = $state(0);
   items = $state<MenuItem[]>([]);
+  #trigger: HTMLElement | undefined;
 
-  /** 在鼠标位置打开。贴到右下角时往回收，免得菜单被窗口裁掉。 */
-  show(event: MouseEvent, items: MenuItem[]): void {
-    const width = 208;
-    const height = 26 * items.length + 12;
-    this.x = Math.min(event.clientX, window.innerWidth - width - 8);
-    this.y = Math.min(event.clientY, window.innerHeight - height - 8);
+  show(event: MouseEvent, items: MenuItem[], trigger?: HTMLElement): void {
+    const keyboard = event.clientX === 0 && event.clientY === 0;
+    const anchor = trigger?.getBoundingClientRect();
+    this.x = keyboard ? (anchor?.left ?? 8) : event.clientX;
+    this.y = keyboard ? (anchor?.bottom ?? 8) : event.clientY;
+    this.#trigger = trigger;
     this.items = items;
     this.open = true;
   }
 
   close(): void {
+    if (!this.open) return;
     this.open = false;
+    const trigger = this.#trigger;
+    this.#trigger = undefined;
+    if (trigger?.isConnected) trigger.focus({ preventScroll: true });
   }
 }
 

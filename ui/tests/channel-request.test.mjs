@@ -32,7 +32,7 @@ for (const settleOld of ['resolve', 'reject']) {
   });
 }
 
-test('closing an editor discards its later failure', async () => {
+test('cancelling a request clears its later failure callback', async () => {
   const request = new ChannelRequest();
   const pending = deferred();
   const results = [];
@@ -42,6 +42,29 @@ test('closing an editor discards its later failure', async () => {
   await Promise.resolve();
   assert.deepEqual(results, []);
 });
+
+for (const settle of ['resolve', 'reject', 'timeout']) {
+  test(`a closed editor reports ${settle} through the detached handler`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const request = new ChannelRequest();
+    const pending = deferred();
+    const results = [];
+    assert.equal(request.start(() => pending.promise, () => assert.fail('closed editor received a result'), 50), true);
+    request.detach((error) => results.push(error));
+    assert.equal(request.start(() => assert.fail('detaching allowed a duplicate request'), () => {}), false);
+
+    if (settle === 'timeout') {
+      t.mock.timers.tick(50);
+      pending.resolve();
+    } else {
+      pending[settle]('server rejected the request');
+    }
+    await Promise.resolve();
+
+    const expected = { resolve: undefined, reject: 'server rejected the request', timeout: '等待服务器响应超时，操作结果未知' };
+    assert.deepEqual(results, [expected[settle]]);
+  });
+}
 
 test('mock channel failures only reject their own calls', async () => {
   const backend = new MockBackend();

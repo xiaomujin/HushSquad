@@ -217,7 +217,19 @@ export interface PttSettings {
   registered: boolean;
 }
 
+export interface SelfPrivacy {
+  mute: boolean;
+  deafen: boolean;
+}
+
+export interface CertificateChange {
+  addr: string;
+  known: number[];
+  observed: number[];
+}
+
 export interface Handlers {
+  onCertificateChanged?: (change: CertificateChange) => void;
   onPhase: (phase: Phase, error?: string) => void;
   onChannels: (channels: Channel[], selfChannel: number, defaultChannelUsers?: number) => void;
   onMembers: (members: Member[], selfUserId: number) => void;
@@ -227,6 +239,7 @@ export interface Handlers {
   onPerms: (perms: number) => void;
   /** 账号列表（管理面板请求之后来一次）。 */
   onAccounts: (accounts: Account[]) => void;
+  onAccountPermissions?: (userId: number, perms: number) => void;
   onNet: (net: Net) => void;
   /**
    * 一条非致命提示（服务器拒绝了一次操作）。
@@ -270,6 +283,8 @@ export interface Backend {
   pttSettings(): Promise<PttSettings>;
   /** 换一个按键，返回规范化之后的写法。认不出 / 被别的程序占了都会抛错。 */
   setPttKey(key: string): Promise<string>;
+  beginPttCapture(): Promise<void>;
+  finishPttCapture(key?: string): Promise<void>;
   /**
    * 读出本机全部设置（键值对）。
    *
@@ -279,7 +294,7 @@ export interface Backend {
   loadSettings(): Promise<Record<string, string>>;
   /** 存一项设置。 */
   saveSetting(key: string, value: string): Promise<void>;
-  setSelf(state: { mute?: boolean; deafen?: boolean }): Promise<void>;
+  setSelf(state: Partial<SelfPrivacy>): Promise<SelfPrivacy>;
   setUser(userId: number, patch: { volume?: number; mute?: boolean; solo?: boolean }): Promise<void>;
   setView(view: View): Promise<void>;
   /** 把别人移到另一个频道（需要 MOVE_ANYONE）。 */
@@ -292,12 +307,8 @@ export interface Backend {
   listUsers(): Promise<void>;
   /** 改某个账号的权限位（需要 ADMIN）。 */
   setUserPerms(userId: number, perms: number): Promise<void>;
-  /**
-   * 忘掉这台服务器记住的证书指纹。
-   *
-   * TOFU 冲突（「指纹变了」）时这是唯一的出路——命令行里是 `--reset-trust`。
-   */
-  forgetTrust(addr: string): Promise<void>;
+  replaceCertificate(change: CertificateChange): Promise<void>;
+  forgetAccountToken(addr: string, username: string): Promise<boolean>;
   selftest(kind: 'digital' | 'acoustic'): Promise<void>;
   subscribe(handlers: Handlers): () => void;
 }
@@ -346,6 +357,7 @@ export class MockBackend implements Backend {
   // 频道表是**实例**的：管理动作要真的改它，而模块级的 CHANNELS 是只读的初始值。
   #channels: Channel[] = CHANNELS.map((c) => ({ ...c }));
   #nextId = 100;
+  #accountPerms = new Map<number, number>();
   #selfChannel = 0;
   #members: Member[] = [];
   #levels: Record<number, number> = {};
@@ -355,6 +367,10 @@ export class MockBackend implements Backend {
   #timers: ReturnType<typeof setInterval>[] = [];
   #voice: VoiceSettings = { mode: 'vad', threshold_db: -38, preroll_frames: 3 };
   #ptt = false;
+  #pttCapturing = false;
+  #sessionActive = false;
+  #reconnecting = false;
+  #selfPrivacy: SelfPrivacy = { mute: false, deafen: false };
   #pttKey = 'Ctrl+Shift+Space';
   /** Mock 的「本地库」：刷新就没了，但契约与真后端一致。 */
   #settings: Record<string, string> = {};
@@ -380,16 +396,22 @@ export class MockBackend implements Backend {
     const generation = ++this.#sessionGeneration;
     this.#stop();
     this.#voice = req.voice;
+    this.#sessionActive = false;
+    this.#selfChannel = 0;
+    this.#reconnecting = false;
+    this.#ptt = false;
+    this.#selfPrivacy = { mute: false, deafen: false };
     this.#handlers?.onPhase('authenticating');
     await sleep(280);
     if (generation !== this.#sessionGeneration) return;
+    this.#sessionActive = true;
     this.#members = [
       { user_id: SELF, name: '小木', channel_id: HALL, self_mute: false, self_deaf: false, mute: false, solo: false, server_mute: false, volume: 100 },
       { user_id: 2, name: '老K', channel_id: HALL, self_mute: false, self_deaf: false, mute: false, solo: false, server_mute: false, volume: 100 },
       { user_id: 3, name: '阿岚', channel_id: HALL, self_mute: true, self_deaf: false, mute: true, solo: false, server_mute: false, volume: 80 },
     ];
     // Mock 里自己是服主：这样评审时能看见管理面板与右键菜单。
-    this.#handlers?.onPerms(511);
+    this.#handlers?.onPerms(this.#accountPerms.get(SELF) ?? 511);
     this.#handlers?.onPhase('connected');
     this.#handlers?.onAudio({
       input: { name: '演示麦克风', sample_rate: 48000, channels: 1 },
@@ -407,6 +429,9 @@ export class MockBackend implements Backend {
 
   async disconnect(): Promise<void> {
     ++this.#sessionGeneration;
+    this.#sessionActive = false;
+    this.#reconnecting = false;
+    this.#ptt = false;
     this.#stop();
     this.#handlers?.onPhase('disconnected');
   }
@@ -554,27 +579,47 @@ export class MockBackend implements Backend {
   }
 
   async setPtt(held: boolean): Promise<void> {
-    this.#ptt = held;
+    this.#ptt = held && this.#canUsePtt();
   }
 
   async reconnect(): Promise<void> {
-    // Mock 没有真连接可断，重连就是「立刻回到频道里」。
+    if (!this.#sessionActive) return;
+    const generation = this.#sessionGeneration;
+    this.#reconnecting = true;
+    this.#ptt = false;
     this.#handlers?.onPhase('reconnecting');
     await sleep(600);
+    if (generation !== this.#sessionGeneration) return;
+    this.#reconnecting = false;
     this.#handlers?.onPhase('in_channel');
+  }
+
+  #canUsePtt(): boolean {
+    return this.#sessionActive && !!this.#selfChannel && !this.#reconnecting && !this.#pttCapturing && this.#voice.mode === 'ptt';
   }
 
   async pttSettings(): Promise<PttSettings> {
     return {
       key: this.#pttKey,
       has_modifier: this.#pttKey.includes('+'),
-      registered: this.#voice.mode === 'ptt',
+      registered: this.#canUsePtt(),
     };
   }
 
   async setPttKey(key: string): Promise<string> {
     this.#pttKey = key;
     return key;
+  }
+
+  async beginPttCapture(): Promise<void> {
+    this.#pttCapturing = true;
+    this.#ptt = false;
+  }
+
+  async finishPttCapture(key?: string): Promise<void> {
+    if (!this.#pttCapturing) return;
+    this.#pttCapturing = false;
+    if (key !== undefined) await this.setPttKey(key);
   }
 
   async loadSettings(): Promise<Record<string, string>> {
@@ -585,16 +630,14 @@ export class MockBackend implements Backend {
     this.#settings[key] = value;
   }
 
-  async setSelf(state: { mute?: boolean; deafen?: boolean }): Promise<void> {
-    // 真后端是「发一条 SetSelfState，等服务器广播 UserUpdated 回来」；Mock 里
-    // 服务器不存在，就自己把那份成员表改掉——**改的是 self_mute，不是 mute**，
-    // 否则界面在浏览器里和真机上看到的就不是同一个字段了。
-    for (const m of this.#members) {
-      if (m.user_id !== SELF) continue;
-      if (state.mute !== undefined) m.self_mute = state.mute;
-      if (state.deafen !== undefined) m.self_deaf = state.deafen;
-    }
+  async setSelf(state: Partial<SelfPrivacy>): Promise<SelfPrivacy> {
+    if (!this.#sessionActive) throw new Error('还没有连接');
+    this.#selfPrivacy = { ...this.#selfPrivacy, ...state };
+    this.#members = this.#members.map((m) => m.user_id === SELF
+      ? { ...m, self_mute: this.#selfPrivacy.mute, self_deaf: this.#selfPrivacy.deafen }
+      : m);
     this.#handlers?.onMembers(this.#members, SELF);
+    return { ...this.#selfPrivacy };
   }
 
   async setUser(userId: number, patch: { volume?: number; mute?: boolean; solo?: boolean }): Promise<void> {
@@ -633,16 +676,23 @@ export class MockBackend implements Backend {
       this.#members.map((m) => ({
         user_id: m.user_id,
         name: m.name,
-        perms: m.user_id === SELF ? 511 : 1,
+        perms: this.#accountPerms.get(m.user_id) ?? (m.user_id === SELF ? 511 : 1),
         anonymous: false,
         online: true,
       })),
     );
   }
 
-  async setUserPerms(_userId: number, _perms: number): Promise<void> {}
+  async setUserPerms(userId: number, perms: number): Promise<void> {
+    if (!this.#members.some((member) => member.user_id === userId)) throw new Error('没有这个账号');
+    this.#accountPerms.set(userId, perms);
+    this.#handlers?.onAccountPermissions?.(userId, perms);
+    if (userId === SELF) this.#handlers?.onPerms(perms);
+  }
 
-  async forgetTrust(_addr: string): Promise<void> {}
+  async replaceCertificate(_change: CertificateChange): Promise<void> {}
+
+  async forgetAccountToken(_addr: string, _username: string): Promise<boolean> { return false; }
 
   async selftest(_kind: 'digital' | 'acoustic'): Promise<void> {}
 
@@ -670,17 +720,18 @@ export class MockBackend implements Backend {
         const vad = Math.min(1, self * 2.4);
         const loud = 20 * Math.log10(Math.max(self, 1e-6));
         // 与 `audio_core::TxGate` 同一条判据：按键**只**在按住说话里算数。
-        const gate =
+        const gate = !this.#selfPrivacy.mute && (
           this.#voice.mode === 'open' ||
           (this.#voice.mode === 'ptt' && this.#ptt) ||
-          (this.#voice.mode === 'vad' && vad >= 0.5 && loud >= this.#voice.threshold_db);
+          (this.#voice.mode === 'vad' && vad >= 0.5 && loud >= this.#voice.threshold_db)
+        );
         this.#meters = {
           ...this.#meters,
           self_level: self,
           talking: kai,
           vad,
           gate,
-          tx: gate,
+          tx: gate && !this.#reconnecting,
           levels: this.#levels,
         };
         if (this.#meters.tx) this.#frames += 1;

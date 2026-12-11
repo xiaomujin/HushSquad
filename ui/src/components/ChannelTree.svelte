@@ -7,7 +7,10 @@
   import {
     applyPending,
     buildTree,
+    channelEntryBlock,
+    channelIsContainer,
     descendantCount,
+    effectiveChannelCapacity,
     moveTarget,
     subtreeMembers,
     type DropTarget,
@@ -30,6 +33,8 @@
     | { kind: 'delete'; channel: Channel };
 
   let dialog = $state<Dialog | null>(null);
+  let addButton: HTMLButtonElement;
+  const fallbackFocus = () => addButton;
   /** 正在拖的频道 id（`null` = 没在拖）。 */
   let dragging = $state<number | null>(null);
   /** 当前高亮的落点；`null` 表示鼠标下不是合法落点。 */
@@ -41,23 +46,24 @@
     return app.members.some((m) => m.channel_id === channelId && (app.meters.levels[m.user_id] ?? 0) > 0.25);
   }
 
+  function entryBlock(channel: Channel): string {
+    return channelEntryBlock(channel, app.defaultChannelUsers, app.selfChannel)
+      || (app.phase === 'reconnecting' ? '正在重连' : '');
+  }
+
   async function join(id: number): Promise<void> {
-    if (app.phase === 'reconnecting') return;
-    // Rust 会按已确认的频道去重。照常转发点击当前频道的意图，
-    // 这样刚点了别处就点回来时也有效，即使界面还没收到切换中的状态。
+    const channel = app.channels.find((item) => item.id === id);
+    const blocked = channel ? entryBlock(channel) : '频道已不存在';
+    if (blocked) {
+      app.notify(blocked);
+      return;
+    }
+    // 重新点击当前频道可以覆盖刚刚发出的切换意图。
     try {
       await backend.joinChannel(id);
     } catch (error) {
       app.notify(String(error));
     }
-  }
-
-  function activate(id: number, isContainer: boolean, hasChildren: boolean): void {
-    if (isContainer || (hasChildren && app.isCollapsed(id))) {
-      app.toggleCollapsed(id);
-      return;
-    }
-    void join(id);
   }
 
   /** 灰掉一项：**显示但不可点**，并说明要什么权限（ADR-0016 §6.4）。 */
@@ -72,21 +78,10 @@
   function channelMenu(event: MouseEvent, channel: Channel): void {
     event.preventDefault();
     event.stopPropagation();
-    const isContainer = (channel.flags & FLAG_CONTAINER) !== 0;
-    const canCreate = app.can(PERM.CREATE_CHANNEL);
-    const canManage = app.can(PERM.MANAGE_CHANNEL);
-    const full = channel.max_users > 0 && channel.members >= channel.max_users;
-    const current = channel.id === app.selfChannel;
-    // 切换中允许选择原频道。服务器确认后，Rust 会判断是否还需要回去。
-    const blocked = isContainer
-      ? '分组不可加入'
-      : app.phase === 'reconnecting'
-        ? '正在重连'
-        : current && app.phase !== 'joining'
-          ? '已经在这个频道'
-          : !current && full
-            ? '频道已满'
-            : '';
+    const isContainer = channelIsContainer(channel);
+    const canCreate = app.can(PERM.CREATE_CHANNEL) && app.phase !== 'reconnecting';
+    const canManage = app.can(PERM.MANAGE_CHANNEL) && app.phase !== 'reconnecting';
+    const blocked = entryBlock(channel);
     const items: MenuItem[] = [
       {
         label: '加入频道',
@@ -108,13 +103,14 @@
         danger: true,
       },
     ];
-    menu.show(event, items);
+    const trigger = (event.currentTarget as HTMLElement).querySelector<HTMLButtonElement>('.ch-primary');
+    menu.show(event, items, trigger ?? undefined);
   }
 
   /** 「频道」区头：只有根级新建。区头的 `+` 按钮做同一件事。 */
   function headerMenu(event: MouseEvent): void {
     event.preventDefault();
-    menu.show(event, [gated('新建频道…', app.can(PERM.CREATE_CHANNEL), () => openCreate(0))]);
+    menu.show(event, [gated('新建频道…', app.can(PERM.CREATE_CHANNEL) && app.phase !== 'reconnecting', () => openCreate(0))], addButton);
   }
 
   // ------------------------------------------------------------ 拖拽
@@ -230,7 +226,13 @@
 >
   <div class="side-h tree-h" role="group" oncontextmenu={headerMenu}>
     <span>频道</span>
-    <button class="tree-add" type="button" title="新建频道" aria-label="新建频道" onclick={() => openCreate(0)}>+</button>
+    <button class="tree-add" type="button" title="新建频道" aria-label="新建频道" bind:this={addButton}
+      aria-disabled={!app.can(PERM.CREATE_CHANNEL) || app.phase === 'reconnecting'}
+      onclick={() => {
+        if (app.phase === 'reconnecting') app.notify('正在重连');
+        else if (!app.can(PERM.CREATE_CHANNEL)) app.notify('需要「新建频道」权限');
+        else openCreate(0);
+      }}>+</button>
   </div>
 
   {#each rows as row (row.channel.id)}
@@ -242,11 +244,8 @@
       class:drop-gap={drop?.kind === 'gap' && drop.id === row.channel.id}
       class:lifted={dragging === row.channel.id}
       style="--d:{row.depth}"
-      role="button"
-      tabindex="0"
-      draggable="true"
-      onclick={() => activate(row.channel.id, row.isContainer, row.hasChildren)}
-      onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && activate(row.channel.id, row.isContainer, row.hasChildren)}
+      role="group"
+      draggable={app.can(PERM.MANAGE_CHANNEL) && app.phase !== 'reconnecting'}
       oncontextmenu={(event) => channelMenu(event, row.channel)}
       ondragstart={(event) => onDragStart(event, row.channel.id)}
       ondragover={(event) => onRowDragOver(event, row)}
@@ -259,24 +258,37 @@
           class="caret"
           class:down={!row.collapsed}
           class:right={row.collapsed}
-          aria-label={row.collapsed ? '展开' : '收起'}
-          onclick={(e) => {
-            e.stopPropagation();
-            app.toggleCollapsed(row.channel.id);
-          }}
+          aria-label={`${row.collapsed ? '展开' : '收起'} ${row.channel.name}`}
+          aria-expanded={!row.collapsed}
+          onclick={() => app.toggleCollapsed(row.channel.id)}
         ></button>
       {:else}
-        <span class="caret"></span>
+        <span class="caret" aria-hidden="true"></span>
       {/if}
-      {#if !row.isContainer}<span class="hash">#</span>{/if}
-      {row.channel.name}
-      {#if speakingIn(row.channel.id) && !row.collapsed}
-        <span class="spk"><i style="height:4px"></i><i style="height:9px"></i><i style="height:6px"></i></span>
-      {/if}
-      {#if row.collapsed && row.hasChildren}
-        <span class="n">{row.subtreeMembers}</span>
-      {:else if !row.isContainer}
-        <span class="n">{row.channel.members}</span>
+      {#snippet label()}
+        {#if !row.isContainer}<span class="hash" aria-hidden="true">#</span>{/if}
+        <span class="ch-name">{row.channel.name}</span>
+        {#if speakingIn(row.channel.id) && !row.collapsed}
+          <span class="spk" aria-hidden="true"><i style="height:4px"></i><i style="height:9px"></i><i style="height:6px"></i></span>
+        {/if}
+        {#if !row.isContainer}
+          <span class="n">{row.channel.members}/{effectiveChannelCapacity(row.channel, app.defaultChannelUsers)}</span>
+        {:else if row.collapsed && row.hasChildren}
+          <span class="n">{row.subtreeMembers}</span>
+        {/if}
+      {/snippet}
+      {#if row.isContainer && !row.hasChildren}
+        <span class="ch-label">{@render label()}</span>
+      {:else if row.isContainer}
+        <button type="button" class="ch-primary" aria-expanded={!row.collapsed} onclick={() => app.toggleCollapsed(row.channel.id)}>
+          {@render label()}
+        </button>
+      {:else}
+        <button type="button" class="ch-primary" aria-current={row.channel.id === app.selfChannel ? 'true' : undefined}
+          aria-disabled={entryBlock(row.channel) !== ''} title={entryBlock(row.channel) || row.channel.name}
+          onclick={() => void join(row.channel.id)}>
+          {@render label()}
+        </button>
       {/if}
     </div>
   {/each}
@@ -293,6 +305,7 @@
       mode="create"
       parentId={dialog.parent}
       parentName={dialog.parentName}
+      {fallbackFocus}
       onclose={() => (dialog = null)}
     />
   {:else if dialog.kind === 'delete'}
@@ -301,9 +314,32 @@
       channel={dialog.channel}
       childCount={descendantCount(app.channels, dialog.channel.id)}
       memberCount={subtreeMembers(app.channels, dialog.channel.id)}
+      {fallbackFocus}
       onclose={() => (dialog = null)}
     />
   {:else}
-    <ChannelDialog mode={dialog.kind} channel={dialog.channel} onclose={() => (dialog = null)} />
+    <ChannelDialog mode={dialog.kind} channel={dialog.channel} {fallbackFocus} onclose={() => (dialog = null)} />
   {/if}
 {/if}
+
+<style>
+  .ch-primary, .ch-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 100%;
+    text-align: left;
+    color: inherit;
+    font: inherit;
+  }
+  .ch-primary { border: 0; background: transparent; cursor: pointer; }
+  .ch-primary[aria-disabled="true"], .tree-add[aria-disabled="true"] { cursor: not-allowed; }
+  .ch-primary:focus-visible, .caret:focus-visible, .tree-add:focus-visible {
+    outline: 1px solid var(--drop);
+    outline-offset: 1px;
+  }
+  .ch-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .n { flex: 0 0 auto; }
+</style>

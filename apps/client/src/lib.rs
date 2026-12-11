@@ -25,6 +25,7 @@
 // 这是命令行程序：输出就是它的功能。实时线程里的日志另有纪律（见 audio-core 文档）。
 #![allow(clippy::print_stdout)]
 
+mod account_requests;
 pub mod app;
 pub mod audio;
 mod cancellation;

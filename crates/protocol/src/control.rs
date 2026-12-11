@@ -42,6 +42,8 @@ pub mod caps {
     pub const CONTROL_PAGING: u64 = 32;
     /// 成功的频道编辑有单独回执。
     pub const CHANNEL_EDIT_RESULTS: u64 = 64;
+    /// 权限修改的目标账号通知向发起者回带请求 ID。
+    pub const ACCOUNT_PERM_RESULTS: u64 = 128;
 }
 
 /// 控制面错误。

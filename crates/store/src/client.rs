@@ -173,6 +173,41 @@ impl ClientStore {
         Ok(())
     }
 
+    /// 将仍与用户核对时相同的旧指纹替换为指定新指纹。
+    pub fn replace_fingerprint(
+        &self,
+        host: &str,
+        known: &[u8; 32],
+        observed: &[u8; 32],
+    ) -> Result<bool, StoreError> {
+        let host = address_key(host)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        if read_fingerprint(&tx, &host)?.as_ref() != Some(known) {
+            return Ok(false);
+        }
+        for (alias, _) in trust_entries(&tx, &host)? {
+            tx.execute("DELETE FROM trust WHERE host = ?1", params![alias])?;
+        }
+        tx.execute(
+            "INSERT INTO trust (host, fingerprint) VALUES (?1, ?2)",
+            params![host, observed.as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// 移除指定服务器和账号的免密凭据。
+    pub fn forget_server_token(&self, host: &str, username: &str) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM account_token WHERE host = ?1 AND username = ?2",
+            params![address_key(host)?, username],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// 忘掉某个主机的信任和全部免密凭据，兼容旧库中的地址写法。
     pub fn forget(&self, host: &str) -> Result<bool, StoreError> {
         let host = address_key(host)?;
@@ -453,6 +488,26 @@ mod tests {
         assert_eq!(first.fingerprint(host).unwrap(), Some(left));
         drop(first);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replacing_a_pin_and_forgetting_a_single_account_are_independent() {
+        let store = ClientStore::open_memory().unwrap();
+        let host = "voice.example:64738";
+        store.pin_or_get(host, &[1; 32]).unwrap();
+        store.set_server_token(host, "alice", &[4]).unwrap();
+        store.set_server_token(host, "bob", &[5]).unwrap();
+        assert!(
+            store
+                .replace_fingerprint("Voice.Example", &[1; 32], &[2; 32])
+                .unwrap()
+        );
+        assert!(!store.replace_fingerprint(host, &[1; 32], &[3; 32]).unwrap());
+        assert_eq!(store.server_token(host, "alice").unwrap(), Some(vec![4]));
+        assert!(store.forget_server_token("Voice.Example", "alice").unwrap());
+        assert_eq!(store.server_token(host, "alice").unwrap(), None);
+        assert_eq!(store.server_token(host, "bob").unwrap(), Some(vec![5]));
+        assert_eq!(store.fingerprint(host).unwrap(), Some([2; 32]));
     }
 
     #[test]

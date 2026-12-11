@@ -8,18 +8,7 @@
   import { DEFAULT_CHANNEL_USERS } from './lib/ipc';
   import { menu } from './lib/menu.svelte';
   import { app } from './lib/state.svelte';
-
-  /** 把 Rust 侧的按键状态读回来。注册与否只有那边知道（它掌握说话方式与会话）。 */
-  async function refreshPtt(): Promise<void> {
-    try {
-      const settings = await backend.pttSettings();
-      app.pttKey = settings.key;
-      app.pttHasModifier = settings.has_modifier;
-      app.pttRegistered = settings.registered;
-    } catch {
-      // 读不到就当没有：界面上不显示注册状态，不影响说话。
-    }
-  }
+  import { refreshPtt, resetSelfPrivacy } from './lib/voice-actions';
 
   function hasRoomSession(): boolean {
     return app.phase === 'connected' || app.phase === 'in_channel' || app.phase === 'joining';
@@ -33,17 +22,16 @@
       if (app.phase === 'reconnecting' && transient) return;
       app.phase = phase;
       app.error = error;
+      if (phase === 'authenticating' || phase === 'disconnected') app.certificateChange = null;
       if (phase === 'authenticating' || phase === 'reconnecting' || phase === 'disconnected' || phase === 'error') {
         app.resetSessionDetails();
         menu.close();
       }
       // 主动断开或最终失败后离开房间。自动重连沿用上一条会话的本机状态。
-      if (phase === 'disconnected' || phase === 'error') {
-        app.selfMute = false;
-        app.deafen = false;
-        // 会话没了，Rust 侧会把全局热键注销掉（见 apps/app/src/ptt.rs）。
+      if (phase === 'authenticating' || phase === 'disconnected' || phase === 'error') {
+        resetSelfPrivacy();
         app.pttRegistered = false;
-      } else if (phase === 'in_channel') {
+      } else if (phase === 'in_channel' || phase === 'connected') {
         // 连上了才会注册按键：按住说话需要一条活着的会话。
         void refreshPtt();
       }
@@ -56,12 +44,6 @@
     onMembers(members, selfUserId) {
       app.members = members;
       app.selfUserId = selfUserId;
-      const me = members.find((m) => m.user_id === selfUserId);
-      if (me) {
-        // Rust 快照带的是本机实际生效的静音和闭听，服务器状态随后同步。
-        app.selfMute = me.self_mute;
-        app.deafen = me.self_deaf;
-      }
     },
     onAudio(audio) {
       app.audio = audio;
@@ -75,12 +57,20 @@
     onAccounts(accounts) {
       if (hasRoomSession()) app.accounts = accounts;
     },
+    onAccountPermissions(userId, perms) {
+      if (hasRoomSession() && app.accounts) {
+        app.accounts = app.accounts.map((account) => account.user_id === userId ? { ...account, perms } : account);
+      }
+    },
     onNet(net) {
       if (hasRoomSession()) app.net = net;
     },
     onNotice(message) {
       // 频道编辑由对应的 IPC 完成，底部提示只显示独立通知。
       app.notify(message);
+    },
+    onCertificateChanged(change) {
+      app.certificateChange = change;
     },
   });
 
@@ -103,6 +93,25 @@
     }
   });
   const inRoom = $derived(hasRoomSession() || app.phase === 'reconnecting');
+  let disconnecting = $state(false);
+
+  function openAudioSettings(): void {
+    menu.close();
+    app.openSettings('audio');
+  }
+
+  async function disconnect(): Promise<void> {
+    if (disconnecting) return;
+    disconnecting = true;
+    try {
+      await backend.disconnect();
+      app.settingsOpen = false;
+    } catch (error) {
+      app.notify(`断开失败：${error}`);
+    } finally {
+      disconnecting = false;
+    }
+  }
 
   // 按键说话（B1）：界面**不监听键盘**。
   //
@@ -167,12 +176,19 @@
   });
 </script>
 
+<!-- 保留登录表单与错误提示，用户可以改完音频设置后接着连接。 -->
+<div class="connect-screen" hidden={inRoom || app.settingsOpen}>
+  <ConnectScreen onsettings={openAudioSettings} />
+</div>
+
 {#if app.settingsOpen}
-  <SettingsScreen onclose={() => (app.settingsOpen = false)} />
+  <SettingsScreen
+    onclose={() => (app.settingsOpen = false)}
+    ondisconnect={inRoom ? disconnect : undefined}
+    {disconnecting}
+  />
 {:else if inRoom}
-  <RoomScreen onsettings={() => app.openSettings('audio')} />
-{:else}
-  <ConnectScreen />
+  <RoomScreen onsettings={openAudioSettings} ondisconnect={disconnect} {disconnecting} />
 {/if}
 
 <ContextMenu />

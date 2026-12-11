@@ -38,6 +38,8 @@ pub fn run() {
             ipc::set_voice,
             ipc::set_ptt,
             ipc::ptt_settings,
+            ipc::begin_ptt_capture,
+            ipc::finish_ptt_capture,
             ipc::set_ptt_key,
             ipc::load_settings,
             ipc::save_setting,
@@ -50,7 +52,8 @@ pub fn run() {
             ipc::update_channel,
             ipc::move_channel,
             ipc::delete_channel,
-            ipc::forget_trust,
+            ipc::replace_certificate,
+            ipc::forget_account_token,
             ipc::list_devices,
             ipc::selftest,
         ])

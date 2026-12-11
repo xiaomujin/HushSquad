@@ -1,9 +1,10 @@
-import { DEFAULT_CHANNEL_USERS, FLAG_CONTAINER, PERM, type Account, type Channel, type Member, type Meters, type Net, type Phase, type View, type VoiceSettings } from './ipc';
+import { DEFAULT_CHANNEL_USERS, FLAG_CONTAINER, PERM, type Account, type CertificateChange, type Channel, type Member, type Meters, type Net, type Phase, type View, type VoiceSettings } from './ipc';
 
 /** 前端持有的**唯一**一份镜像（ADR-0013：真相在 Rust，这里只是最近一次快照）。 */
 class AppState {
   phase = $state<Phase>('disconnected');
   error = $state<string | undefined>(undefined);
+  certificateChange = $state<CertificateChange | null>(null);
 
   channels = $state<Channel[]>([]);
   defaultChannelUsers = $state(DEFAULT_CHANNEL_USERS);
@@ -27,6 +28,10 @@ class AppState {
   panelOpen = $state(false);
   selfMute = $state(false);
   deafen = $state(false);
+  selfPrivacyPending = $state(false);
+  canSetSelfPrivacy = $derived(
+    this.phase === 'connected' || this.phase === 'in_channel' || this.phase === 'joining' || this.phase === 'reconnecting',
+  );
 
   // 3 帧 = 30 ms。再多就要拿延迟换（补发是一次性突发，会挤爆对方的抖动缓冲），
   // 见 ADR-0015。

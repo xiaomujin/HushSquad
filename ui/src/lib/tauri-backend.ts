@@ -60,7 +60,9 @@ type WireEvent =
   | ({ kind: 'meters' } & Meters)
   | ({ kind: 'net' } & WireNet)
   | { kind: 'accounts'; accounts: Account[] }
+  | { kind: 'account_permissions'; user_id: number; perms: number }
   | { kind: 'notice'; message: string }
+  | ({ kind: 'certificate_changed' } & import('./ipc').CertificateChange)
   | { kind: 'phase'; phase: Phase; error: string | null };
 
 /** 真后端。 */
@@ -181,6 +183,14 @@ export class TauriBackend implements Backend {
     return invoke<string>('set_ptt_key', { key });
   }
 
+  async beginPttCapture(): Promise<void> {
+    await invoke('begin_ptt_capture');
+  }
+
+  async finishPttCapture(key?: string): Promise<void> {
+    await invoke('finish_ptt_capture', { key });
+  }
+
   async loadSettings(): Promise<Record<string, string>> {
     return invoke<Record<string, string>>('load_settings');
   }
@@ -216,8 +226,8 @@ export class TauriBackend implements Backend {
     await invoke('set_user_perms', { userId, perms });
   }
 
-  async setSelf(state: { mute?: boolean; deafen?: boolean }): Promise<void> {
-    await invoke('set_self', { mute: state.mute, deafen: state.deafen });
+  async setSelf(state: Partial<import('./ipc').SelfPrivacy>): Promise<import('./ipc').SelfPrivacy> {
+    return invoke('set_self', state);
   }
 
   async setUser(
@@ -235,8 +245,12 @@ export class TauriBackend implements Backend {
   /** 视图偏好是纯界面状态，不进 Rust。 */
   async setView(_view: View): Promise<void> {}
 
-  async forgetTrust(addr: string): Promise<void> {
-    await invoke('forget_trust', { addr });
+  async replaceCertificate(change: import('./ipc').CertificateChange): Promise<void> {
+    await invoke('replace_certificate', { change });
+  }
+
+  async forgetAccountToken(addr: string, username: string): Promise<boolean> {
+    return invoke('forget_account_token', { addr, username });
   }
 
   async selftest(kind: 'digital' | 'acoustic'): Promise<void> {
@@ -270,6 +284,12 @@ export class TauriBackend implements Backend {
         break;
       case 'accounts':
         handlers.onAccounts(event.accounts);
+        break;
+      case 'account_permissions':
+        handlers.onAccountPermissions?.(event.user_id, event.perms);
+        break;
+      case 'certificate_changed':
+        handlers.onCertificateChanged?.({ addr: event.addr, known: event.known, observed: event.observed });
         break;
       case 'notice':
         handlers.onNotice(event.message);

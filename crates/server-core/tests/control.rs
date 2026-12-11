@@ -685,7 +685,8 @@ fn nobody_can_grant_permissions_they_do_not_have() {
 #[test]
 fn the_owner_bit_moves_atomically() {
     let (mut s, db) = roles();
-    let alice = connect(&mut s, "alice", "alice-pw", 1);
+    let capability = protocol::caps::ACCOUNT_PERM_RESULTS;
+    let alice = common::connect_with_caps(&mut s, "alice", "alice-pw", 1, capability);
     let bob = connect(&mut s, "bob", "bob-pw", 2);
 
     let actions = send_control(
@@ -709,16 +710,22 @@ fn the_owner_bit_moves_atomically() {
         server_core::perms::ADMIN_ROLE,
         "alice 应当降成管理员（服主位被清掉，其余位不动）"
     );
-    // 两条 PermsChanged：一条给新服主，一条给旧服主。两人都还在线，所以都收到。
-    let changed: Vec<u32> = sent_messages(&actions)
+    let changed: Vec<_> = sent_messages(&actions)
         .into_iter()
-        .filter_map(|(_, msg)| match &msg.kind {
-            Some(Kind::PermsChanged(p)) => Some(p.user_id),
+        .filter_map(|(to, msg)| match &msg.kind {
+            Some(Kind::PermsChanged(p)) => Some((to, msg.request_id, p.user_id, p.perms)),
             _ => None,
         })
         .collect();
-    assert!(changed.contains(&2), "新服主要收到 PermsChanged");
-    assert!(changed.contains(&1), "旧服主也要收到（他的权限变了）");
+    assert_eq!(
+        changed,
+        [
+            (alice.id, 0, 1, server_core::perms::ADMIN_ROLE),
+            (bob.id, 0, 1, server_core::perms::ADMIN_ROLE),
+            (alice.id, 11, 2, server_core::perms::OWNER_ROLE),
+            (bob.id, 0, 2, server_core::perms::OWNER_ROLE),
+        ]
+    );
     // 在线会话的权限要**立刻**变：bob 不用重连就已经是服主了。
     assert_eq!(
         s.session(bob.id).unwrap().perms,
@@ -729,6 +736,60 @@ fn the_owner_bit_moves_atomically() {
         s.session(alice.id).unwrap().perms,
         server_core::perms::ADMIN_ROLE,
         "旧服主的会话要降成管理员"
+    );
+}
+
+#[test]
+fn a_self_demotion_still_sends_the_receipt_to_its_requester() {
+    let (mut s, db) = roles();
+    let alice = connect(&mut s, "alice", "alice-pw", 1);
+    let capability = protocol::caps::ACCOUNT_PERM_RESULTS;
+    let bob = common::connect_with_caps(&mut s, "bob", "bob-pw", 2, capability);
+    let carol = common::connect_with_caps(&mut s, "carol", "carol-pw", 3, capability);
+    let member = server_core::perms::MEMBER;
+
+    let actions = send_control(
+        &mut s,
+        bob.id,
+        Kind::SetUserPerms(pb::SetUserPerms {
+            user_id: 2,
+            perms: member,
+        }),
+        16,
+    );
+
+    assert!(errors(&actions).is_empty());
+    assert_eq!(db.perms_of(2), member);
+    assert_eq!(s.session(bob.id).unwrap().perms, member);
+    let changed: Vec<_> = sent_messages(&actions)
+        .into_iter()
+        .filter_map(|(to, msg)| match &msg.kind {
+            Some(Kind::PermsChanged(p)) => Some((to, msg.request_id, p.user_id, p.perms)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changed, [(alice.id, 0, 2, member), (bob.id, 16, 2, member)]);
+    assert!(
+        sent_messages(&actions)
+            .iter()
+            .all(|(to, _)| *to != carol.id)
+    );
+
+    let legacy_write = send_control(
+        &mut s,
+        alice.id,
+        Kind::SetUserPerms(pb::SetUserPerms {
+            user_id: 2,
+            perms: server_core::perms::ADMIN_ROLE,
+        }),
+        17,
+    );
+    let messages = sent_messages(&legacy_write);
+    assert_eq!(messages.len(), 2);
+    assert!(
+        messages
+            .iter()
+            .all(|(_, msg)| msg.request_id == 0 && matches!(msg.kind, Some(Kind::PermsChanged(_))))
     );
 }
 

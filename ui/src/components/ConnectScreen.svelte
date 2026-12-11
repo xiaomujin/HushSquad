@@ -1,6 +1,9 @@
 <script lang="ts">
   import { backend } from '../lib/backend';
+  import type { CertificateChange } from '../lib/ipc';
   import { app } from '../lib/state.svelte';
+
+  let { onsettings }: { onsettings: () => void } = $props();
 
   let busy = $state(false);
   let cancelling = $state(false);
@@ -62,14 +65,47 @@
     }
   }
 
-  async function forget(): Promise<void> {
+  let trustBusy = $state(false);
+  let confirmedChange = $state<CertificateChange | null>(null);
+
+  const fingerprint = (bytes: number[]): string => bytes.map((byte) => byte.toString(16).padStart(2, '0')).join(':');
+
+  async function replaceCertificate(): Promise<void> {
+    const change = app.certificateChange;
+    if (!change || confirmedChange !== change || trustBusy) return;
+    trustBusy = true;
     failure = '';
     info = '';
     try {
-      await backend.forgetTrust(app.addr);
-      info = '已忘掉这台服务器的指纹和免密凭据。确认服务器地址后再连接。';
+      await backend.replaceCertificate($state.snapshot(change));
+      if (app.certificateChange !== change) return;
+      app.addr = change.addr;
+      app.certificateChange = null;
+      app.error = undefined;
+      confirmedChange = null;
+      info = '已保存你核对的新指纹，可以重新连接。';
     } catch (error) {
       failure = String(error);
+    } finally {
+      trustBusy = false;
+    }
+  }
+
+  async function forgetToken(): Promise<void> {
+    if (connecting || cancelling || trustBusy || !user.trim()) return;
+    const addr = app.addr;
+    const name = user.trim();
+    if (!window.confirm(`清除「${name}」在 ${addr} 的免密凭据？下次登录需要密码。`)) return;
+    trustBusy = true;
+    failure = '';
+    info = '';
+    try {
+      const changed = await backend.forgetAccountToken(addr, name);
+      info = changed ? '已清除该账号的免密凭据。' : '该账号没有保存免密凭据。';
+    } catch (error) {
+      failure = String(error);
+    } finally {
+      trustBusy = false;
     }
   }
 </script>
@@ -97,7 +133,10 @@
   </div>
 
   <div class="c-right">
-    <h2>连接到服务器</h2>
+    <div class="connect-head">
+      <h2>连接到服务器</h2>
+      <button class="btn" type="button" onclick={onsettings} disabled={connecting || cancelling}>音频设置</button>
+    </div>
 
     <label class="f">服务器地址
       <div class="inp"><input bind:value={app.addr} spellcheck="false" /></div>
@@ -136,16 +175,28 @@
       </div>
     {/if}
 
-    <div class="cert">
-      <div class="h"><span class="dot ok"></span>首次连接这台服务器 · 会记住它的指纹</div>
-      <div class="tiny">
-        连上之后由 Rust 侧把证书指纹存进本地库；下次指纹变了会直接拒绝并提示你确认。
-        这里不预先显示指纹——连之前它还不存在。
-      </div>
-    </div>
+    {#if app.certificateChange && !connecting && !cancelling}
+      {@const change = app.certificateChange}
+      {#key change}
+        <div class="cert" role="group" aria-label="服务器证书变化">
+          <div class="h"><span class="dot warn"></span>{change.addr} 的证书已变化</div>
+          <div class="tiny">请通过其他渠道向服务器管理员核对新指纹。</div>
+          <div class="fp">旧指纹 {fingerprint(change.known)}</div>
+          <div class="fp">新指纹 {fingerprint(change.observed)}</div>
+          <label class="dlg-chk">
+            <input type="checkbox" checked={confirmedChange === change} disabled={trustBusy}
+              onchange={(event) => (confirmedChange = event.currentTarget.checked ? change : null)} />
+            我已核对新指纹
+          </label>
+          <button class="btn" type="button" onclick={replaceCertificate} disabled={confirmedChange !== change || trustBusy}>保存新指纹</button>
+        </div>
+      {/key}
+    {:else}
+      <div class="tiny">首次连接时会记住服务器证书的指纹。之后如果指纹变化，连接会停止并提示你核对。</div>
+    {/if}
 
-    {#if app.phase === 'error' && app.error}
-      <div class="note warn">{app.error}</div>
+    {#if app.phase === 'error' && app.error && !app.certificateChange && !failure}
+      <div class="note warn" role="alert">{app.error}</div>
     {/if}
     {#if failure}
       <div class="note warn">{failure}</div>
@@ -159,12 +210,14 @@
         {cancelling ? '正在取消…' : '取消连接'}
       </button>
     {:else}
-      <button class="btn-primary" onclick={connect}>连接</button>
+      <button class="btn-primary" onclick={connect} disabled={trustBusy}>连接</button>
     {/if}
 
-    {#if !connecting && !cancelling && (failure || app.phase === 'error')}
+    {#if account}
       <div class="btns">
-        <button class="btn" onclick={forget}>忘掉这台服务器的指纹并重试</button>
+        <button class="btn" type="button" onclick={forgetToken} disabled={!user.trim() || connecting || cancelling || trustBusy}>
+          清除此账号的免密凭据
+        </button>
       </div>
     {/if}
   </div>

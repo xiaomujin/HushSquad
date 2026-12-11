@@ -4,6 +4,7 @@ export const CHANNEL_REQUEST_TIMEOUT_MS = 10_000;
 /** 一个界面一次只等待一个频道操作的结果。 */
 export class ChannelRequest {
   #cancelActive: (() => void) | undefined;
+  #onResult: ((error?: string) => void) | undefined;
 
   start(
     run: () => Promise<void>,
@@ -15,15 +16,18 @@ export class ChannelRequest {
     const cancel = () => {
       clearTimeout(timer);
       this.#cancelActive = undefined;
+      this.#onResult = undefined;
     };
     const finish = (error?: string) => {
-      // 超时、关闭或重试后，旧请求的完成结果只由服务器快照体现。
+      // 旧请求即使晚到，也不能接管下一次提交。
       if (this.#cancelActive !== cancel) return;
+      const report = this.#onResult;
       cancel();
-      onResult(error);
+      report?.(error);
     };
     const timer = setTimeout(() => finish('等待服务器响应超时，操作结果未知'), timeoutMs);
     this.#cancelActive = cancel;
+    this.#onResult = onResult;
     void (async () => {
       try {
         await run();
@@ -34,6 +38,11 @@ export class ChannelRequest {
       finish();
     })();
     return true;
+  }
+
+  /** 弹层关闭后继续等待，改用全局反馈。 */
+  detach(onResult: (error?: string) => void): void {
+    if (this.#cancelActive) this.#onResult = onResult;
   }
 
   cancel(): void {

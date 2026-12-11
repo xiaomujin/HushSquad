@@ -1,15 +1,13 @@
 <script lang="ts">
-  import { backend } from '../lib/backend';
   import { dbfs, levelPct } from '../lib/format';
   import { app } from '../lib/state.svelte';
+  import { setSelfPrivacy } from '../lib/voice-actions';
 
-  // 静音 / 闭听是服务器广播回来的状态（`Member.self_mute`），不是界面自己记的：
-  // 之前这里读的是 `app.self?.mute`（本机把某人静音的偏好），对自己永远是 false，
-  // 于是按钮点下去什么都不变，看起来像「没有恢复按钮」。
+  // 全部入口使用同一份 Rust 已确认的本机状态。
   const selfMute = $derived(app.selfMute);
   const deafen = $derived(app.deafen);
-  const sending = $derived(app.meters.tx && !selfMute);
   const reconnecting = $derived(app.phase === 'reconnecting');
+  const sending = $derived(app.meters.tx && !selfMute && !reconnecting && !app.audio?.input_fault);
 
   const modeLabel = $derived(
     app.voice.mode === 'vad' ? '语音激活' : app.voice.mode === 'ptt' ? '按住说话' : '常开',
@@ -30,8 +28,8 @@
       class="ptt"
       class:on={sending}
       class:off={reconnecting || selfMute}
-      disabled={reconnecting}
-      onclick={() => void backend.setSelf({ mute: !selfMute }).catch((error) => app.notify(String(error)))}
+      disabled={!app.canSetSelfPrivacy || app.selfPrivacyPending}
+      onclick={() => void setSelfPrivacy({ mute: !selfMute })}
     >
       <i class="vad"></i>{reconnecting ? modeLabel : selfMute ? '已静音' : sending ? '正在发送' : modeLabel}
     </button>
@@ -62,8 +60,8 @@
       class="act"
       class:on={selfMute}
       aria-pressed={selfMute}
-      disabled={reconnecting}
-      onclick={() => void backend.setSelf({ mute: !selfMute }).catch((error) => app.notify(String(error)))}
+      disabled={!app.canSetSelfPrivacy || app.selfPrivacyPending}
+      onclick={() => void setSelfPrivacy({ mute: !selfMute })}
     >
       {selfMute ? '取消静音' : '静音'}
     </button>
@@ -71,8 +69,8 @@
       class="act"
       class:on={deafen}
       aria-pressed={deafen}
-      disabled={reconnecting}
-      onclick={() => void backend.setSelf({ deafen: !deafen }).catch((error) => app.notify(String(error)))}
+      disabled={!app.canSetSelfPrivacy || app.selfPrivacyPending}
+      onclick={() => void setSelfPrivacy({ deafen: !deafen })}
     >
       {deafen ? '取消闭听' : '闭听'}
     </button>

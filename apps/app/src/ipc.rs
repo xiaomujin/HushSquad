@@ -24,6 +24,7 @@ use hushsquad_client::VoiceMode;
 use hushsquad_client::config::Config;
 use hushsquad_client::host::{ChannelEdit, Command};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 
@@ -45,12 +46,43 @@ pub struct AppState {
     pub(crate) ptt_operation: Arc<Mutex<()>>,
     /// 键现在注册着吗。与 `ptt` 分开：键可以改，注册状态是运行时事实。
     pub(crate) ptt_registration: Arc<Mutex<Option<ptt::Registration>>>,
+    /// 录入组合键期间禁止后台会话重新注册热键。
+    pub(crate) ptt_capturing: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
 struct Connection {
     signals: Arc<supervisor::Signals>,
     session: Option<Session>,
+    local: Option<SharedLocalSettings>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SelfPrivacy {
+    mute: bool,
+    deafen: bool,
+}
+
+impl Connection {
+    fn set_privacy(&self, mute: Option<bool>, deafen: Option<bool>) -> Result<SelfPrivacy, String> {
+        let local = self
+            .local
+            .as_ref()
+            .filter(|_| !self.signals.stopping())
+            .ok_or_else(|| "还没有连接".to_owned())?;
+        let mut snapshot = local.lock().map_err(|_| "本机设置锁中毒".to_owned())?;
+        let settings = Arc::make_mut(&mut snapshot);
+        if let Some(mute) = mute {
+            settings.muted = mute;
+        }
+        if let Some(deafen) = deafen {
+            settings.deafened = deafen;
+        }
+        Ok(SelfPrivacy {
+            mute: settings.muted,
+            deafen: settings.deafened,
+        })
+    }
 }
 
 impl Default for AppState {
@@ -64,6 +96,7 @@ impl Default for AppState {
             ptt: Arc::new(Mutex::new(KeyBinding::default())),
             ptt_operation: Arc::default(),
             ptt_registration: Arc::default(),
+            ptt_capturing: Arc::default(),
         }
     }
 }
@@ -344,6 +377,7 @@ pub async fn connect(
         }
         *voice = ActiveVoiceSettings::from(&cfg);
         slot.signals = Arc::clone(&signals);
+        slot.local = None;
         let session = Session::start(
             cfg,
             events,
@@ -352,6 +386,7 @@ pub async fn connect(
             Arc::clone(&local),
         )?;
         let watcher = session.watcher();
+        slot.local = Some(Arc::clone(&local));
         slot.session = Some(session);
         watcher
     };
@@ -377,6 +412,7 @@ pub async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<()
             .lock()
             .map_err(|_| "会话状态锁中毒".to_owned())?;
         slot.signals.stop();
+        slot.local = None;
         if let Some(session) = slot.session.take() {
             session.stop();
         }
@@ -408,14 +444,12 @@ pub fn set_self(
     state: State<'_, AppState>,
     mute: Option<bool>,
     deafen: Option<bool>,
-) -> Result<(), String> {
-    if let Some(mute) = mute {
-        state.send(Command::SetMute(mute))?;
-    }
-    if let Some(deafen) = deafen {
-        state.send(Command::SetDeafen(deafen))?;
-    }
-    Ok(())
+) -> Result<SelfPrivacy, String> {
+    state
+        .connection
+        .lock()
+        .map_err(|_| "会话状态锁中毒".to_owned())?
+        .set_privacy(mute, deafen)
 }
 
 /// 调某个人：本机音量 / 静音 / 独听。
@@ -472,6 +506,46 @@ pub fn ptt_settings(state: State<'_, AppState>) -> ptt::PttView {
     ptt::view(state.inner())
 }
 
+#[tauri::command]
+pub async fn begin_ptt_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let state = state.inner();
+    let _guard = state
+        .ptt_operation
+        .lock()
+        .map_err(|_| "全局热键状态锁中毒".to_owned())?;
+    // 先清掉按住状态、注销旧键，再让窗口开始接收按键。
+    ptt::unregister_locked(&app, state)?;
+    state.ptt_capturing.store(true, Ordering::Release);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn finish_ptt_capture(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    key: Option<String>,
+) -> Result<(), String> {
+    let state = state.inner();
+    let _guard = state
+        .ptt_operation
+        .lock()
+        .map_err(|_| "全局热键状态锁中毒".to_owned())?;
+    if !state.ptt_capturing.swap(false, Ordering::AcqRel) {
+        return Ok(());
+    }
+    match key {
+        Some(spec) => match KeyBinding::parse(&spec) {
+            Ok(binding) => change_ptt_key_locked(&app, state, binding).map(|_| ()),
+            Err(error) => {
+                ptt::sync_locked(&app, state)
+                    .map_err(|restore| format!("{error}。恢复原按键失败：{restore}"))?;
+                Err(error)
+            }
+        },
+        None => ptt::sync_locked(&app, state),
+    }
+}
+
 /// 换一个按键，返回规范化之后的写法。
 ///
 /// 三步都可能失败，且失败点不同，所以错误文案要分清楚：认不出组合 / 键被别的程序
@@ -488,12 +562,24 @@ pub async fn set_ptt_key(
         .ptt_operation
         .lock()
         .map_err(|_| "全局热键状态锁中毒".to_owned())?;
-    let previous = inner.ptt_key();
-    ptt::unregister_locked(&app, &inner)?;
-    inner.set_ptt_key(binding.clone());
-    if let Err(error) = ptt::sync_locked(&app, &inner) {
-        inner.set_ptt_key(previous);
-        let _ = ptt::sync_locked(&app, &inner);
+    if inner.ptt_capturing.load(Ordering::Acquire) {
+        return Err("请先完成当前录键".to_owned());
+    }
+    change_ptt_key_locked(&app, &inner, binding)
+}
+
+fn change_ptt_key_locked(
+    app: &AppHandle,
+    state: &AppState,
+    binding: KeyBinding,
+) -> Result<String, String> {
+    let previous = state.ptt_key();
+    ptt::unregister_locked(app, state)?;
+    state.set_ptt_key(binding.clone());
+    if let Err(error) = ptt::sync_locked(app, state) {
+        state.set_ptt_key(previous);
+        ptt::sync_locked(app, state)
+            .map_err(|restore| format!("{error}。恢复原按键失败：{restore}"))?;
         return Err(error);
     }
     ptt::save(&binding)
@@ -557,19 +643,34 @@ pub fn kick_user(state: State<'_, AppState>, user_id: u32, reason: String) -> Re
     state.send(Command::KickUser { user_id, reason })
 }
 
-/// 请求账号列表（需要 `ADMIN`）。结果走 `Event::Accounts`，不走返回值。
+/// 请求账号列表（需要 `ADMIN`），等待完整结果。数据通过 `Event::Accounts` 推送。
 #[tauri::command]
-pub fn list_users(state: State<'_, AppState>) -> Result<(), String> {
-    state.send(Command::ListUsers)
+pub async fn list_users(state: State<'_, AppState>) -> Result<(), String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state.send(Command::ListUsers { reply })?;
+    tokio::time::timeout(std::time::Duration::from_secs(15), result)
+        .await
+        .map_err(|_| "等待账号列表超时".to_owned())?
+        .map_err(|_| "会话结束，未收到账号列表".to_owned())?
 }
 
-/// 改某个账号的权限位（需要 `ADMIN`）。
-///
-/// 服务器会再校验一遍「授予的位必须是自己的子集」，所以这里不做二次判断——
-/// 两处判断迟早会不一致，而**服务器那次才算数**。
+/// 修改权限（需要 `ADMIN`），等待服务端确认。
 #[tauri::command]
-pub fn set_user_perms(state: State<'_, AppState>, user_id: u32, perms: u64) -> Result<(), String> {
-    state.send(Command::SetUserPerms { user_id, perms })
+pub async fn set_user_perms(
+    state: State<'_, AppState>,
+    user_id: u32,
+    perms: u64,
+) -> Result<(), String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    state.send(Command::SetUserPerms {
+        user_id,
+        perms,
+        reply,
+    })?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), result)
+        .await
+        .map_err(|_| "等待角色变更结果超时，操作结果未知，请刷新列表".to_owned())?
+        .map_err(|_| "会话结束，未收到角色变更结果".to_owned())?
 }
 
 // ---------------------------------------------------------------- 频道结构（P7-2）
@@ -652,18 +753,32 @@ pub async fn delete_channel(state: State<'_, AppState>, channel_id: u32) -> Resu
 
 // ---------------------------------------------------------------- 信任
 
-/// 忘掉这台服务器记住的证书指纹与免密 token。
-///
-/// 用户看到「指纹变了」的报错时，这是唯一的出路 —— 命令行里是 `--reset-trust`，
-/// 界面上不能没有对应的按钮，否则那个错误就是死胡同。
+/// 保存用户已核对的新证书指纹。若信任记录已变化，则必须重新连接核对。
 #[tauri::command]
-pub fn forget_trust(addr: String) -> Result<(), String> {
+pub fn replace_certificate(
+    change: hushsquad_client::control::CertificateChange,
+) -> Result<(), String> {
     let store = hushsquad_client::local::open(None)?;
-    let addr = hushsquad_client::config::normalize_server_address(&addr)?;
-    store
-        .forget(&addr)
-        .map_err(|error| format!("忘掉指纹和免密凭据失败：{error}"))?;
-    Ok(())
+    if store
+        .replace_fingerprint(&change.addr, &change.known, &change.observed)
+        .map_err(|error| format!("保存证书指纹失败：{error}"))?
+    {
+        Ok(())
+    } else {
+        Err("已保存的指纹发生变化，请重新连接核对。".to_owned())
+    }
+}
+
+/// 只删除指定账号的免密凭据。
+#[tauri::command]
+pub fn forget_account_token(addr: String, username: String) -> Result<bool, String> {
+    let username = username.trim();
+    if username.is_empty() {
+        return Err("请填写要清除免密凭据的用户名。".to_owned());
+    }
+    hushsquad_client::local::open(None)?
+        .forget_server_token(&addr, username)
+        .map_err(|error| format!("清除免密凭据失败：{error}"))
 }
 
 // ---------------------------------------------------------------- 设备
@@ -745,6 +860,36 @@ pub fn selftest(kind: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_connection_accepts_privacy_updates_without_a_transport() {
+        let local = SharedLocalSettings::default();
+        let connection = Connection {
+            local: Some(Arc::clone(&local)),
+            ..Connection::default()
+        };
+        let before = local.lock().unwrap().clone();
+        assert_eq!(
+            connection.set_privacy(Some(true), Some(true)).unwrap(),
+            SelfPrivacy {
+                mute: true,
+                deafen: true
+            },
+        );
+        assert!(!before.muted && !before.deafened);
+        let next = local.lock().unwrap().clone();
+        assert!(next.muted && next.deafened);
+        assert_eq!(
+            connection.set_privacy(None, Some(false)).unwrap(),
+            SelfPrivacy {
+                mute: true,
+                deafen: false
+            },
+        );
+        connection.signals.stop();
+        assert!(connection.set_privacy(Some(false), None).is_err());
+        assert!(Connection::default().set_privacy(Some(true), None).is_err());
+    }
 
     #[test]
     fn desktop_account_requires_a_username_and_never_prompts_on_stdin() {

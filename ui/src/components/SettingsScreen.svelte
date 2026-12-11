@@ -1,35 +1,18 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { backend } from '../lib/backend';
-  import { ROLES, roleOf, type AudioDevices, type AudioStream } from '../lib/ipc';
+  import type { AudioDevices, AudioStream } from '../lib/ipc';
+  import AccountsPanel from './AccountsPanel.svelte';
   import { app, PERM } from '../lib/state.svelte';
+  import { changePttCapture, refreshPtt, setSelfPrivacy } from '../lib/voice-actions';
 
-  let { onclose }: { onclose: () => void } = $props();
+  let { onclose, ondisconnect, disconnecting }: {
+    onclose: () => void;
+    ondisconnect?: () => Promise<void>;
+    disconnecting: boolean;
+  } = $props();
 
   const canAdmin = $derived(app.can(PERM.ADMIN));
-  const canManageAccounts = $derived(canAdmin && (app.phase === 'in_channel' || app.phase === 'joining'));
-  /** 下拉里能选的角色：服主位只能由服主转移，不放进下拉。 */
-  const assignable = ROLES.filter((role) => role.id !== 'owner');
-
-  /** 服务器页：一打开就拉一次账号列表（含离线的）。 */
-  $effect(() => {
-    if (app.settingsTab === 'server' && canManageAccounts) {
-      void backend.listUsers().catch((error) => app.notify(String(error)));
-    }
-  });
-
-  async function setRole(userId: number, perms: number): Promise<void> {
-    if (!canManageAccounts || !app.accounts?.some((account) => account.user_id === userId)) return;
-    try {
-      await backend.setUserPerms(userId, perms);
-      // 服务器会把 PermsChanged 发给本人和所有管理员，但**不广播别人的**权限，
-      // 所以这里主动再拉一次，让面板上别人的角色也立刻变。
-      await backend.listUsers();
-      failure = '';
-    } catch (error) {
-      failure = String(error);
-    }
-  }
 
   type Tier = { id: string; name: string; desc: string; latency: string };
   const tiers: Tier[] = [
@@ -90,19 +73,51 @@
   //
   // 键的真身在 Rust 侧：它注册全局热键、落库、换模式时注销。这里只做两件事：
   // 显示当前的键、把用户按下的组合拼成插件认的写法交给它。
-  let capturing = $state(false);
+  let capturePhase = $state<'idle' | 'pausing' | 'capturing' | 'restoring'>('idle');
   let keyError = $state('');
+  let capturedKey: { code: string; spec: string } | undefined;
+  let destroyed = false;
 
-  async function refreshPtt(): Promise<void> {
+  async function beginCapture(): Promise<void> {
+    if (capturePhase !== 'idle') return;
+    keyError = '';
+    capturePhase = 'pausing';
     try {
-      const settings = await backend.pttSettings();
-      app.pttKey = settings.key;
-      app.pttHasModifier = settings.has_modifier;
-      app.pttRegistered = settings.registered;
-    } catch {
-      // 读不到就不显示注册状态，不影响说话。
+      await changePttCapture(true);
+      if (capturePhase !== 'pausing') return;
+      app.pttRegistered = false;
+      capturePhase = 'capturing';
+    } catch (error) {
+      if (capturePhase !== 'pausing') return;
+      keyError = String(error);
+      capturePhase = 'idle';
+      await refreshPtt();
     }
   }
+
+  async function finishCapture(key?: string): Promise<void> {
+    if (capturePhase === 'idle' || capturePhase === 'restoring') return;
+    capturedKey = undefined;
+    capturePhase = 'restoring';
+    try {
+      await changePttCapture(false, key);
+    } catch (error) {
+      if (destroyed || app.settingsTab !== 'audio') app.notify(`恢复全局按键失败：${error}`);
+      else keyError = String(error);
+    } finally {
+      await refreshPtt();
+      capturePhase = 'idle';
+    }
+  }
+
+  onDestroy(() => {
+    destroyed = true;
+    void finishCapture();
+  });
+
+  $effect(() => {
+    if (app.settingsTab !== 'audio') untrack(() => void finishCapture());
+  });
 
   /**
    * 把一次 keydown 拼成插件认的组合写法。
@@ -122,32 +137,24 @@
   }
 
   function onCaptureKey(event: KeyboardEvent): void {
-    if (!capturing) return;
-    // 捕获期间把按键全吃掉：否则按 Ctrl+Shift+K 会顺手触发别的快捷键。
+    if (capturePhase !== 'pausing' && capturePhase !== 'capturing') return;
     event.preventDefault();
     event.stopPropagation();
     if (event.code === 'Escape') {
-      capturing = false;
+      void finishCapture();
       return;
     }
-    if (event.repeat) return;
+    if (capturePhase !== 'capturing' || event.repeat || capturedKey || event.isComposing) return;
     const spec = specOf(event);
-    if (spec === null) return;
-    capturing = false;
-    void captureKey(spec);
+    if (spec !== null) capturedKey = { code: event.code, spec };
   }
 
-  async function captureKey(spec: string): Promise<void> {
-    keyError = '';
-    try {
-      const display = await backend.setPttKey(spec);
-      app.pttKey = display;
-      app.pttHasModifier = display.includes('+');
-      await refreshPtt();
-    } catch (error) {
-      keyError = String(error);
-      await refreshPtt();
-    }
+  function onCaptureRelease(event: KeyboardEvent): void {
+    if (capturePhase !== 'capturing') return;
+    event.preventDefault();
+    event.stopPropagation();
+    // 等主键松开再注册，避免这次录键本身变成「按住说话」。
+    if (capturedKey?.code === event.code) void finishCapture(capturedKey.spec);
   }
 
   function setMode(mode: 'vad' | 'ptt' | 'open'): void {
@@ -164,10 +171,17 @@
   // 所以这里只把它当**参考**显示，不当成「一定在说话」。
   const vad = $derived(app.meters.vad ?? 0);
   const gate = $derived(app.meters.gate ?? false);
+  const transmitStatus = $derived(
+    app.phase === 'reconnecting' ? '重连中 · 未发送'
+      : app.audio?.input_fault ? '麦克风故障 · 未发送'
+        : !app.canSetSelfPrivacy ? '未连接'
+          : app.selfMute ? '已静音 · 未发送'
+            : app.meters.tx ? '正在发送'
+              : '未发送',
+  );
 </script>
 
-<!-- 改键时把按键全吃掉：只在 capturing 为真时生效，平时不拦任何键。 -->
-<svelte:window onkeydown={onCaptureKey} />
+<svelte:window onkeydown={onCaptureKey} onkeyup={onCaptureRelease} onblur={() => void finishCapture()} />
 
 <div class="settings">
   <header class="top">
@@ -176,6 +190,21 @@
     </div>
     <div class="top-right">
       <span class="chip mono">0.1.0</span>
+      {#if app.canSetSelfPrivacy}
+        <button class="act" type="button" class:on={app.selfMute} aria-pressed={app.selfMute}
+          onclick={() => void setSelfPrivacy({ mute: !app.selfMute })} disabled={app.selfPrivacyPending}>
+          {app.selfMute ? '取消静音' : '静音'}
+        </button>
+        <button class="act" type="button" class:on={app.deafen} aria-pressed={app.deafen}
+          onclick={() => void setSelfPrivacy({ deafen: !app.deafen })} disabled={app.selfPrivacyPending}>
+          {app.deafen ? '取消闭听' : '闭听'}
+        </button>
+      {/if}
+      {#if ondisconnect}
+        <button class="btn" type="button" onclick={ondisconnect} disabled={disconnecting}>
+          {disconnecting ? '正在断开…' : '断开'}
+        </button>
+      {/if}
       <button class="icon-btn" title="返回" onclick={onclose}>✕</button>
     </div>
   </header>
@@ -198,58 +227,7 @@
     </nav>
 
     {#if app.settingsTab === 'server'}
-      <div class="set-main">
-        <h2>服务器</h2>
-        <div class="group">
-          <div class="g-h">账号与角色</div>
-          {#if app.phase === 'reconnecting'}
-            <div class="tiny">重连中，暂时无法管理账号。</div>
-          {:else if !canAdmin}
-            <div class="tiny">只有管理员能看这一页。</div>
-          {:else if app.accounts === null}
-            <div class="tiny">等待服务器返回账号列表…</div>
-          {:else if app.accounts.length === 0}
-            <div class="tiny">还没有账号。</div>
-          {:else}
-            <table class="acct">
-              <thead>
-                <tr><th>用户名</th><th>状态</th><th>角色</th><th>位</th></tr>
-              </thead>
-              <tbody>
-                {#each app.accounts as a (a.user_id)}
-                  <tr class:focus={a.user_id === app.accountsFocus}>
-                    <td>
-                      {a.name}
-                      {#if a.anonymous}<span class="badge">匿名</span>{/if}
-                    </td>
-                    <td class="mono">{a.online ? '● 在线' : '○ 离线'}</td>
-                    <td>
-                      {#if a.perms & 256}
-                        <span class="mono">服主</span>
-                      {:else}
-                        <select
-                          value={roleOf(a.perms)?.perms ?? ''}
-                          onchange={(event) => setRole(a.user_id, Number(event.currentTarget.value))}
-                        >
-                          {#if !roleOf(a.perms)}<option value="">自定义（{a.perms}）</option>{/if}
-                          {#each assignable as role (role.id)}
-                            <option value={role.perms}>{role.label}</option>
-                          {/each}
-                        </select>
-                      {/if}
-                    </td>
-                    <td class="mono">{a.perms}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-            <div class="tiny" style="max-width:640px;margin-top:8px">
-              角色只决定能做什么。<b style="color:var(--tx2)">服务器对每次操作都会重新校验</b>，
-              改权限不需要重启。服主位只能由服主转移，所以下拉里没有这一项。
-            </div>
-          {/if}
-        </div>
-      </div>
+      <AccountsPanel />
     {:else}
       <div class="set-main">
       <h2>音频</h2>
@@ -288,7 +266,9 @@
             <div class="tiny">
               本次会话：{describeStream(direction.stream)}
               {#if direction.fault}
-                <div class="warn" role="alert">设备流失效：{direction.fault.message}。请选择可用设备后重新连接。</div>
+                <div class="warn" role="alert">设备流失效：{direction.fault.message}。请选择可用设备。</div>
+              {:else if devices && selector && !direction.list.some((device) => device.selector === selector && device.supports_48k)}
+                <div class="warn" role="status">已选设备不可用。请选择系统默认或其他可用设备。</div>
               {/if}
             </div>
           </div>
@@ -300,7 +280,10 @@
           </button>
           {#if deviceError}<span class="tiny warn" role="alert">枚举设备失败：{deviceError}</span>{/if}
         </div>
-        <div class="tiny">设备需要支持 48 kHz。设备和处理档选项在下次手动连接时生效。</div>
+        <div class="tiny">
+          设备需要支持 48 kHz。设备和处理档选项在下次手动连接时生效。
+          {#if ondisconnect}选择完成后，在右上角断开，再返回连接页重新连接。{/if}
+        </div>
       </div>
 
       <div class="group">
@@ -341,18 +324,19 @@
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <button
               class="btn"
-              class:on={capturing}
-              onclick={() => {
-                capturing = true;
-                keyError = '';
-              }}
+              class:on={capturePhase === 'capturing'}
+              onclick={() => void beginCapture()}
+              disabled={capturePhase !== 'idle'}
             >
-              {capturing ? '按下你要用的键…' : app.pttKey}
+              {capturePhase === 'pausing' ? '正在暂停全局按键…'
+                : capturePhase === 'capturing' ? '按下并松开组合键…'
+                  : capturePhase === 'restoring' ? '正在恢复全局按键…'
+                    : app.pttKey}
             </button>
-            <span class="chip" class:live={app.pttRegistered}>
-              {app.pttRegistered ? '已注册 · 任何窗口都有效' : '未注册'}
+            <span class="chip" class:live={capturePhase === 'idle' && app.pttRegistered}>
+              {capturePhase === 'capturing' ? '全局按键已暂停' : app.pttRegistered ? '已注册 · 任何窗口都有效' : '未注册'}
             </span>
-            {#if capturing}
+            {#if capturePhase === 'capturing'}
               <span class="tiny">Esc 取消</span>
             {/if}
           </div>
@@ -401,7 +385,8 @@
               <i style="width:{Math.round(vad * 100)}%"></i>
             </div>
             <span class="mono" style="font-size:11px;color:var(--tx3)">VAD {vad.toFixed(2)}</span>
-            <span class="chip" class:live={gate}>{gate ? '门开着 · 在发' : '门关着 · 不发'}</span>
+            <span class="chip">门控{gate && !app.audio?.input_fault ? '开启' : '关闭'}</span>
+            <span class="chip" class:live={transmitStatus === '正在发送'}>{transmitStatus}</span>
           </div>
         </div>
         <div class="field">
