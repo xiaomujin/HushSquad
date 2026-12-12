@@ -17,6 +17,7 @@
 //! | `ptt_settings` / `set_ptt_key`（按键绑定） | 真的（全局热键 + 落进本地库） |
 //! | `list_devices` | 真的（cpal 枚举 + 采样率区间） |
 //! | `set_audio_device` | 只切换指定方向，自动重连沿用最新选择 |
+//! | `set_echo_cancellation` | 会话内切换回声消除，自动重连沿用最新选择 |
 //! | `selftest` | **还没有**：返回一条明确的错误，不假装在测 |
 
 use std::sync::{Arc, Mutex};
@@ -58,6 +59,7 @@ struct Connection {
     local: Option<SharedLocalSettings>,
     mic: Option<String>,
     speaker: Option<String>,
+    echo_cancellation: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -67,6 +69,23 @@ pub struct SelfPrivacy {
 }
 
 impl Connection {
+    fn apply_audio(&self, cfg: &mut Config) {
+        cfg.mic.clone_from(&self.mic);
+        cfg.speaker.clone_from(&self.speaker);
+        cfg.echo_cancellation = self.echo_cancellation;
+    }
+
+    fn set_echo_cancellation(&mut self, enabled: bool) -> Result<(), String> {
+        if self.local.is_none() || self.signals.stopping() {
+            return Err("还没有连接".to_owned());
+        }
+        self.echo_cancellation = enabled;
+        if let Some(session) = self.session.as_ref().filter(|s| !s.is_finished()) {
+            session.send(Command::SetEchoCancellation(enabled));
+        }
+        Ok(())
+    }
+
     fn set_audio_device(&mut self, input: bool, selector: Option<String>) -> Result<(), String> {
         if self.local.is_none() || self.signals.stopping() {
             return Err("还没有连接".to_owned());
@@ -211,8 +230,7 @@ impl AppState {
             return Ok(None);
         }
         voice.apply(&mut cfg);
-        cfg.mic.clone_from(&slot.mic);
-        cfg.speaker.clone_from(&slot.speaker);
+        slot.apply_audio(&mut cfg);
         let session = Session::start(cfg, events, app, Arc::clone(signals), local)?;
         let watcher = session.watcher();
         slot.session = Some(session);
@@ -245,12 +263,15 @@ pub struct AudioSettings {
     mic: Option<String>,
     speaker: Option<String>,
     chain: Option<String>,
+    #[serde(default)]
+    echo_cancellation: bool,
 }
 
 impl AudioSettings {
     fn apply(self, cfg: &mut Config) -> Result<(), String> {
         cfg.mic = self.mic.filter(|selector| !selector.is_empty());
         cfg.speaker = self.speaker.filter(|selector| !selector.is_empty());
+        cfg.echo_cancellation = self.echo_cancellation;
         if let Some(chain) = self.chain {
             if !hushsquad_client::audio::available_chains().contains(&chain.as_str()) {
                 return Err(format!("当前版本无法使用此处理档：{chain}"));
@@ -401,6 +422,7 @@ pub async fn connect(
         slot.local = None;
         slot.mic.clone_from(&cfg.mic);
         slot.speaker.clone_from(&cfg.speaker);
+        slot.echo_cancellation = cfg.echo_cancellation;
         let session = Session::start(
             cfg,
             events,
@@ -820,6 +842,16 @@ pub fn set_audio_device(
         .set_audio_device(input, selector)
 }
 
+/// 在当前会话切换回声消除；退避时由下一次会话启动应用。
+#[tauri::command]
+pub fn set_echo_cancellation(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state
+        .connection
+        .lock()
+        .map_err(|_| "会话状态锁中毒".to_owned())?
+        .set_echo_cancellation(enabled)
+}
+
 /// 一个音频设备。
 #[derive(Debug, Serialize)]
 pub struct Device {
@@ -967,6 +999,22 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_uses_latest_echo_cancellation_setting() {
+        let mut connection = Connection::default();
+        assert!(connection.set_echo_cancellation(true).is_err());
+        connection.local = Some(SharedLocalSettings::default());
+        let mut cfg = Config::default();
+        for enabled in [true, false] {
+            connection.set_echo_cancellation(enabled).unwrap();
+            connection.apply_audio(&mut cfg);
+            assert_eq!(cfg.echo_cancellation, enabled);
+        }
+        connection.signals.stop();
+        assert!(connection.set_echo_cancellation(true).is_err());
+        assert!(!connection.echo_cancellation);
+    }
+
+    #[test]
     fn desktop_audio_selection_is_applied_on_connection() {
         let request = |audio| ConnectRequest {
             addr: "localhost".to_owned(),
@@ -978,11 +1026,20 @@ mod tests {
         assert_eq!(defaults.mic, None);
         assert_eq!(defaults.speaker, None);
         assert_eq!(defaults.chain, "highpass,rnn,agc2");
+        assert!(!defaults.echo_cancellation);
+        let legacy = serde_json::from_str(r#"{"chain":"none"}"#).unwrap();
+        assert!(
+            !request(Some(legacy))
+                .into_config()
+                .unwrap()
+                .echo_cancellation
+        );
 
         let selected = request(Some(AudioSettings {
             mic: Some("id:wasapi:selected-input".to_owned()),
             speaker: Some("id:wasapi:selected-output".to_owned()),
             chain: Some("none".to_owned()),
+            echo_cancellation: true,
         }))
         .into_config()
         .unwrap();
@@ -992,11 +1049,13 @@ mod tests {
             Some("id:wasapi:selected-output")
         );
         assert_eq!(selected.chain, "none");
+        assert!(selected.echo_cancellation);
         assert!(
             request(Some(AudioSettings {
                 mic: None,
                 speaker: None,
                 chain: Some("not-a-tier".to_owned()),
+                echo_cancellation: false,
             }))
             .into_config()
             .is_err()

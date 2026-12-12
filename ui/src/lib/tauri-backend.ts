@@ -155,6 +155,10 @@ export class TauriBackend implements Backend {
     await invoke('set_audio_device', { input, selector });
   }
 
+  async setEchoCancellation(enabled: boolean): Promise<void> {
+    await invoke('set_echo_cancellation', { enabled });
+  }
+
   /** 上行语音模式只改本机的发包时机；连接之前的设置跟着 connect 一起下去。 */
   async setVoice(settings: VoiceSettings): Promise<void> {
     await invoke('set_voice', {

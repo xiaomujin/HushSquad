@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { MockBackend } from '../src/lib/ipc.ts';
-import { audioFaultLabel } from '../src/lib/format.ts';
+import { audioChainLabel, audioFaultLabel } from '../src/lib/format.ts';
 import { TauriBackend } from '../src/lib/tauri-backend.ts';
 
-async function connect(backend, mode) {
+async function connect(backend, mode, audio) {
   await backend.connect({
+    audio,
     addr: '127.0.0.1:64738',
     identity: { kind: 'anonymous' },
     trust: { kind: 'remember', fingerprint: 'dev' },
@@ -40,6 +41,56 @@ function observe(backend) {
 async function emitMeters() {
   await new Promise((resolve) => setTimeout(resolve, 60));
 }
+
+test('echo status follows the live snapshot, including direct mode and fallback', () => {
+  assert.equal(audioChainLabel(null), '无采集处理链');
+  assert.equal(audioChainLabel({ chain: 'none', echo_cancellation: true }), '直通 + AEC');
+  assert.equal(audioChainLabel({ chain: 'none', echo_cancellation: false, echo_error: 'unavailable' }), '直通');
+  assert.equal(audioChainLabel({ chain: 'highpass,rnn,agc2', echo_cancellation: true }), '高通 + RNNoise + AEC');
+});
+
+test('echo switches independently and keeps the last backoff preference without stale snapshots', async (t) => {
+  const backend = new MockBackend();
+  t.after(() => backend.disconnect());
+  const observed = observe(backend);
+  await assert.rejects(backend.setEchoCancellation(true), /还没有连接/);
+  await connect(backend, 'vad', { mic: null, speaker: null, chain: 'none', echo_cancellation: true });
+  assert.equal(observed.audio.echo_cancellation, true);
+  assert.equal(observed.audio.echo_error, null);
+  await backend.setAudioDevice(false, 'mock:headset');
+  assert.equal(observed.audio.echo_cancellation, true);
+  const active = observed.audio;
+  await backend.setEchoCancellation(false);
+  assert.deepEqual(observed.audio, { ...active, echo_cancellation: false });
+  const beforeRetry = observed.audio;
+  const retry = backend.reconnect();
+  await backend.setEchoCancellation(false);
+  await backend.setEchoCancellation(true);
+  assert.equal(observed.phase, 'reconnecting');
+  assert.equal(observed.audio, beforeRetry);
+  await retry;
+  assert.deepEqual(observed.audio, active);
+  await backend.disconnect();
+  await assert.rejects(backend.setEchoCancellation(false), /还没有连接/);
+  await connect(backend, 'vad');
+  assert.equal(observed.audio.echo_cancellation, false);
+});
+
+test('desktop forwards the echo flag and propagates IPC failures', async (t) => {
+  const calls = [];
+  globalThis.window = { __TAURI_INTERNALS__: { invoke(command, args) {
+    calls.push([command, args]);
+    if (!args.enabled) throw new Error('还没有连接');
+  } } };
+  t.after(() => { delete globalThis.window; });
+  const backend = new TauriBackend();
+  await backend.setEchoCancellation(true);
+  await assert.rejects(backend.setEchoCancellation(false), /还没有连接/);
+  assert.deepEqual(calls, [
+    ['set_echo_cancellation', { enabled: true }],
+    ['set_echo_cancellation', { enabled: false }],
+  ]);
+});
 
 test('audio selection changes one stream and survives a reconnect without changing the chain', async (t) => {
   const backend = new MockBackend();

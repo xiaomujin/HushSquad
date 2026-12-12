@@ -16,7 +16,7 @@
 //! # 已知缺口（写在这里而不是藏起来）
 //!
 //! - **设备必须 48 kHz**：不做重采样（`rubato` 已在依赖里，留给后续）；
-//! - **不做回声消除**：外放 + 麦克风会啸叫，请戴耳机；
+//! - **回声消除只参考本应用混音**：不采集其他应用的播放内容；
 //! - **频道密码与服务器侧权限**：v1 的服务器还不校验它们（上行的语音激活 /
 //!   按住说话是**本机**行为，与服务器无关）。
 
@@ -32,6 +32,7 @@ mod channel_edit;
 pub mod config;
 mod connection;
 pub mod control;
+mod echo;
 pub mod host;
 pub mod local;
 mod receive_track;

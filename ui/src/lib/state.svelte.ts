@@ -50,8 +50,12 @@ class AppState {
   chain = $state('highpass,rnn,agc2');
   mic = $state<string | null>(null);
   speaker = $state<string | null>(null);
+  echoCancellation = $state(false);
+  echoPending = $state(false);
   audio = $state<import('./ipc').AudioStatus | null>(null);
-  audioSettings = $derived({ mic: this.mic, speaker: this.speaker, chain: this.chain });
+  audioSettings = $derived({
+    mic: this.mic, speaker: this.speaker, chain: this.chain, echo_cancellation: this.echoCancellation,
+  });
   addr = $state('127.0.0.1:64738');
 
   /** 折叠的分组 / 有子节点的频道 id。 */

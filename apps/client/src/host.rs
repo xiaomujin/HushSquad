@@ -170,6 +170,10 @@ pub struct AudioView {
     pub input_fault: Option<AudioFaultView>,
     /// 播放流故障。
     pub output_fault: Option<AudioFaultView>,
+    /// 实际运行状态，等待设备时为 false。
+    pub echo_cancellation: bool,
+    /// 处理失败时保留原有上行路径，向外壳报告原因。
+    pub echo_error: Option<String>,
 }
 
 /// 低频状态快照。
@@ -317,6 +321,8 @@ pub enum Command {
     SetMute(bool),
     /// 自己闭听 / 取消。
     SetDeafen(bool),
+    /// 不重启音频设备，切换声学回声消除。
+    SetEchoCancellation(bool),
     /// 切换一路音频设备，不影响另一路或网络会话。
     SetAudioDevice {
         /// `true` 为麦克风，`false` 为扬声器。

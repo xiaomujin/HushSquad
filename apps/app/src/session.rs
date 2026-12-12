@@ -203,6 +203,7 @@ struct PendingCommands {
     voice: Option<Command>,
     mic: Option<Command>,
     speaker: Option<Command>,
+    echo_cancellation: Option<Command>,
 }
 
 impl PendingCommands {
@@ -211,6 +212,7 @@ impl PendingCommands {
             Command::SetVoice { .. } => self.voice = Some(command),
             Command::SetAudioDevice { input: true, .. } => self.mic = Some(command),
             Command::SetAudioDevice { input: false, .. } => self.speaker = Some(command),
+            Command::SetEchoCancellation(_) => self.echo_cancellation = Some(command),
             _ => {
                 if self.queue.len() >= COMMAND_QUEUE {
                     self.queue.pop_front();
@@ -225,6 +227,7 @@ impl PendingCommands {
             .take()
             .or_else(|| self.mic.take())
             .or_else(|| self.speaker.take())
+            .or_else(|| self.echo_cancellation.take())
             .or_else(|| self.queue.pop_front())
     }
 }
@@ -500,6 +503,21 @@ mod tests {
                 input: false,
                 selector: None
             })
+        ));
+        assert!(matches!(commands.pop(), Some(Command::JoinChannel(1))));
+    }
+
+    #[test]
+    fn full_queue_keeps_only_the_latest_echo_cancellation_setting() {
+        let mut commands = PendingCommands::default();
+        commands.push(Command::SetEchoCancellation(true));
+        commands.push(Command::SetEchoCancellation(false));
+        for _ in 0..=COMMAND_QUEUE {
+            commands.push(Command::JoinChannel(1));
+        }
+        assert!(matches!(
+            commands.pop(),
+            Some(Command::SetEchoCancellation(false))
         ));
         assert!(matches!(commands.pop(), Some(Command::JoinChannel(1))));
     }

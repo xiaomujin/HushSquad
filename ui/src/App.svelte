@@ -46,7 +46,7 @@
       app.selfUserId = selfUserId;
     },
     onAudio(audio) {
-      app.audio = audio;
+      if (hasRoomSession()) app.audio = audio;
     },
     onMeters(meters) {
       if (hasRoomSession()) app.meters = meters;
@@ -77,6 +77,7 @@
   // 开发/评审用：?autoconnect=1&view=list&panel=1 直接把界面推进到房间状态。
   // 只影响浏览器里的 Mock，Tauri 侧不会读到这些参数。
   $effect(() => {
+    if (!settingsLoaded) return;
     const q = new URLSearchParams(location.search);
     if (q.get('view') === 'list') app.view = 'list';
     if (q.get('panel') === '1') app.panelOpen = true;
@@ -125,7 +126,9 @@
 
   // ---------------------------------------------------------------- 设置落盘（B4）
   //
-  const SETTING_KEYS = ['voice_mode', 'voice_threshold', 'view', 'addr', 'audio_mic', 'audio_speaker', 'audio_chain'] as const;
+  const SETTING_KEYS = [
+    'voice_mode', 'voice_threshold', 'view', 'addr', 'audio_mic', 'audio_speaker', 'audio_chain', 'audio_echo_cancellation',
+  ] as const;
   let settingsLoaded = $state(false);
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -146,6 +149,7 @@
         app.mic = saved.audio_mic || null;
         app.speaker = saved.audio_speaker || null;
         if (saved.audio_chain) app.chain = saved.audio_chain;
+        app.echoCancellation = saved.audio_echo_cancellation === 'true';
       })
       .catch(() => {
         // 读不到就用默认值：一个存坏的库不该让界面起不来。
@@ -165,6 +169,7 @@
       audio_mic: app.mic ?? '',
       audio_speaker: app.speaker ?? '',
       audio_chain: app.chain,
+      audio_echo_cancellation: String(app.echoCancellation),
     };
     if (!settingsLoaded) return;
     clearTimeout(saveTimer);
@@ -178,7 +183,9 @@
 
 <!-- 保留登录表单与错误提示，用户可以改完音频设置后接着连接。 -->
 <div class="connect-screen" hidden={inRoom || app.settingsOpen}>
-  <ConnectScreen onsettings={openAudioSettings} />
+  {#if settingsLoaded}
+    <ConnectScreen onsettings={openAudioSettings} />
+  {/if}
 </div>
 
 {#if app.settingsOpen}

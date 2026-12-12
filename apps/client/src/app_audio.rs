@@ -9,6 +9,39 @@ use crate::audio::MeteredSource;
 use crate::host::{AudioFaultView, LocalSettings};
 
 impl App<'_> {
+    /// 偏好跟着连接走，算法实例只在两路设备都可用时存在。
+    pub(super) fn sync_echo(&mut self) {
+        let mut active = false;
+        let mut error = None;
+        if let Some(playout) = &mut self.playout {
+            playout.echo.set_enabled(
+                self.cfg.echo_cancellation
+                    && matches!(self.source, Some(Source::Capture(_)))
+                    && self.client.roster().my_channel() != 0,
+            );
+            active = playout.echo.active();
+            error = playout.echo.failure;
+        }
+        if active == self.audio.echo_cancellation && error == self.audio.echo_error.as_deref() {
+            return;
+        }
+        self.audio.echo_cancellation = active;
+        self.audio.echo_error = error.map(str::to_owned);
+        self.preroll.clear();
+        if let Some(Source::Capture(capture)) = &self.source {
+            self.chain_ms = capture.chain_latency_ms();
+            if active {
+                self.chain_ms += audio_core::samples_to_ms(audio_core::echo::Echo::LATENCY_SAMPLES);
+                if self.applied_ptt.held && self.gate.config().mode == audio_core::VoiceMode::Ptt {
+                    self.ptt_warmup = self
+                        .ptt_warmup
+                        .max((self.chain_ms / FRAME_MS as f32).ceil() as u32);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
     pub(super) fn select_device(&mut self, input: bool, selector: Option<String>) {
         if input {
             if self.cfg.no_mic || self.cfg.tone.is_some() || self.cfg.mic == selector {
@@ -33,6 +66,7 @@ impl App<'_> {
         };
         self.audio.input_fault = Some(self.input.restart(old, cause));
         self.audio.input = None;
+        self.chain_ms = 0.0;
         self.preroll.clear();
         self.gate.reset();
         self.gate_quiet = 0;

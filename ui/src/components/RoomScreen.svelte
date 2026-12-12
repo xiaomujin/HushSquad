@@ -3,7 +3,7 @@
   import ChannelTree from './ChannelTree.svelte';
   import MemberArea from './MemberArea.svelte';
   import NetworkPanel from './NetworkPanel.svelte';
-  import { audioFaultLabel, initial } from '../lib/format';
+  import { audioChainLabel, audioFaultLabel, initial } from '../lib/format';
   import { backend } from '../lib/backend';
   import { roleOf } from '../lib/ipc';
   import { app } from '../lib/state.svelte';
@@ -17,10 +17,6 @@
     disconnecting: boolean;
   } = $props();
 
-  const chain = $derived(app.audio?.chain);
-  const chainLabel = $derived(
-    chain === 'none' ? '直通' : chain?.includes('dfn3') ? '高通 + DFN3' : chain?.includes('rnn') ? '高通 + RNNoise' : chain === 'highpass,agc2' ? '高通 + AGC2' : chain ?? '无采集处理链',
-  );
   const jitter = $derived(app.net ? `${Math.round(app.net.jitter_ms)} ms` : '—');
   const rtt = $derived(app.net && app.net.rtt_p50 > 0 ? `${app.net.rtt_p50.toFixed(1)} ms` : '—');
   const reconnecting = $derived(app.phase === 'reconnecting');
@@ -50,6 +46,8 @@
       {/if}
       {#if fault}
         <button class="chip warn" title={fault.message} onclick={onsettings}>{faultDevice}{audioFaultLabel(fault)} · 查看设置</button>
+      {:else if app.audio?.echo_error}
+        <button class="chip warn" title={app.audio.echo_error} onclick={onsettings}>回声消除不可用 · 查看设置</button>
       {/if}
       <span class="chip mono session-address" title={app.addr}>{app.addr}</span>
     </div>
@@ -109,7 +107,7 @@
       <h1 title={app.channelName || '大厅'}>{app.channelName || '大厅'}</h1>
       <div class="meta">
         <span class="chip">{app.roomMembers.length} 人</span>
-        <span class="chip">{chainLabel}</span>
+        <span class="chip">{audioChainLabel(app.audio)}</span>
         <span class="chip mono">10 ms</span>
       </div>
       <button

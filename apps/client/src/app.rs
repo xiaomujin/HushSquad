@@ -846,6 +846,7 @@ async fn run_inner(
 impl<'a> App<'a> {
     /// 事件循环。
     async fn drive(&mut self, control: TlsStream<TcpStream>, udp: UdpSocket) -> Result<(), String> {
+        self.sync_echo();
         let (mut reader, mut writer) = tokio::io::split(control);
         // 握手期间也可以改隐私状态。先采样并应用，再处理首个媒体帧或公布会话已就绪。
         if let Some(settings) = self.host.and_then(Host::local_settings) {
@@ -950,6 +951,7 @@ impl<'a> App<'a> {
             self.list_pages.mark_sent(Instant::now());
         }
         self.on_stream_events(now);
+        self.sync_echo();
         self.sample_ptt();
         self.send_voice(udp);
         for peer in self.peers.values_mut() {
@@ -1220,6 +1222,7 @@ impl<'a> App<'a> {
     ) -> Result<(), String> {
         while let Some(command) = self.host.and_then(|host| host.command()) {
             match command {
+                Command::SetEchoCancellation(enabled) => self.cfg.echo_cancellation = enabled,
                 Command::SetAudioDevice { input, selector } => {
                     self.select_device(input, selector);
                 }

@@ -1,4 +1,12 @@
-import type { AudioFault } from './ipc';
+import type { AudioFault, AudioStatus } from './ipc';
+
+export function audioChainLabel(audio: AudioStatus | null): string {
+  const chain = audio?.chain;
+  if (!chain) return '无采集处理链';
+  const name = chain === 'none' ? '直通' : chain.includes('dfn3') ? '高通 + DFN3'
+    : chain.includes('rnn') ? '高通 + RNNoise' : chain === 'highpass,agc2' ? '高通 + AGC2' : chain;
+  return audio?.echo_cancellation ? `${name} + AEC` : name;
+}
 
 export function audioFaultLabel(fault: AudioFault): string {
   if (fault.kind === 'recovering') return '恢复中';

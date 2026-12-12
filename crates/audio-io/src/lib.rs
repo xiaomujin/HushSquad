@@ -136,6 +136,8 @@ fn classify(error: &cpal::Error) -> StreamEvent {
 /// 采集侧计数。
 #[derive(Debug, Default)]
 pub struct CaptureStats {
+    /// 最新缓冲末尾在 wall_nanos 时间轴上的位置，供双向处理估计采集延迟。
+    pub capture_end_nanos: AtomicU64,
     /// 环形缓冲满而丢弃的样本数（丢的是**新**样本，见模块注释）。
     pub dropped_samples: AtomicU64,
     /// 需要重建流的错误次数。
@@ -332,8 +334,10 @@ impl Watchdog {
     }
 
     /// 回调里调一次，代价是一次 QPC 读（与时间戳通道同源，无分配、无锁）。
-    fn touch(shared: &WatchdogShared) {
-        shared.last_nanos.store(wall_nanos(), Ordering::Relaxed);
+    fn touch(shared: &WatchdogShared) -> u64 {
+        let now = wall_nanos();
+        shared.last_nanos.store(now, Ordering::Relaxed);
+        now
     }
 }
 
@@ -817,8 +821,17 @@ where
         .build_input_stream::<T, _, _>(
             config,
             move |data: &[T], info: &cpal::InputCallbackInfo| {
-                Watchdog::touch(&watchdog);
+                let now = Watchdog::touch(&watchdog);
                 let frames = (data.len() / channels) as u64;
+                // 两路流的设备时钟原点未必相同，只用各自相对回调的偏移。
+                let ts = info.timestamp();
+                let age = ts
+                    .callback
+                    .duration_since(ts.capture)
+                    .as_nanos()
+                    .min(500_000_000) as u64;
+                let span = frames * 1_000_000_000 / u64::from(config.sample_rate);
+                let end = now.saturating_sub(age.saturating_sub(span));
                 if let Some(sink) = stamps.as_mut() {
                     let stamp = CallbackStamp {
                         stream_nanos: u64::try_from(info.timestamp().capture.as_nanos())
@@ -845,6 +858,7 @@ where
                         stats.dropped_samples.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                stats.capture_end_nanos.store(end, Ordering::Relaxed);
                 stats.update_peak(peak);
             },
             move |err| {
@@ -873,6 +887,9 @@ where
 ///
 /// 实现纪律与回调本身一致：`next_sample` 内零分配、零锁、零日志。
 pub trait SampleSource: Send {
+    /// 本批首个样本预计播放的时刻（wall_nanos 时间轴）。单流音源无需处理。
+    fn begin_buffer(&mut self, _playback_ns: u64) {}
+
     /// 取一个样本；`None` 表示这一刻没有数据（调用方补静音并计一次欠载）。
     fn next_sample(&mut self) -> Option<f32>;
 }
@@ -1046,7 +1063,14 @@ where
         .build_output_stream::<T, _, _>(
             config,
             move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
-                Watchdog::touch(&watchdog);
+                let now = Watchdog::touch(&watchdog);
+                let ts = info.timestamp();
+                let delay = ts
+                    .playback
+                    .duration_since(ts.callback)
+                    .as_nanos()
+                    .min(500_000_000) as u64;
+                source.begin_buffer(now + delay);
                 let frames = (data.len() / channels) as u64;
                 let mut real_frames = 0_u64;
                 for frame in data.chunks_exact_mut(channels) {

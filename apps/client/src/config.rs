@@ -46,6 +46,7 @@ pub const USAGE: &str = r"HushSquad 客户端
   --no-mic                不开麦克风（只听）
   --no-speaker            不开扬声器（只发）
   --chain <档位串>        上行处理链（默认 highpass,rnn,agc2；none 表示直通）
+  --aec                   用本机播放的队友语音做回声消除（默认关闭）
   --voice <方式>          上行门控：vad / ptt / open（默认 open，见下）
   --vad-threshold <dBFS>  语音激活的能量门限（默认 -50）。低于它的帧一律不发
   --preroll <帧>          开门时补发几帧（默认 3 = 30 ms，0 表示不补）
@@ -116,6 +117,8 @@ pub struct Config {
     pub no_speaker: bool,
     /// 上行处理链。
     pub chain: String,
+    /// 用本机的最终播放混音消除声学回声，独立于处理档。
+    pub echo_cancellation: bool,
     /// 上行门控方式。
     pub voice: audio_core::VoiceMode,
     /// 语音激活的能量门限（dBFS）。
@@ -167,6 +170,7 @@ impl Default for Config {
             no_mic: false,
             no_speaker: false,
             chain: "highpass,rnn,agc2".to_owned(),
+            echo_cancellation: false,
             // 命令行默认常开：脚本与 e2e 断言的是「每帧一个包」。
             // 产品默认是语音激活，那个默认值在界面侧（`apps/app` 的 ConnectRequest）。
             voice: audio_core::VoiceMode::Open,
@@ -217,6 +221,7 @@ impl Config {
                 "--no-mic" => config.no_mic = true,
                 "--no-speaker" => config.no_speaker = true,
                 "--chain" => config.chain = value()?,
+                "--aec" => config.echo_cancellation = true,
                 "--voice" => config.voice = audio_core::VoiceMode::parse(&value()?)?,
                 "--vad-threshold" => {
                     config.vad_threshold_db = value()?
@@ -387,6 +392,14 @@ mod tests {
         let config = parse(&[]).unwrap();
         assert_eq!(config.voice, audio_core::VoiceMode::Open);
         assert_eq!(config.preroll_frames, 3);
+    }
+
+    #[test]
+    fn echo_is_opt_in_and_independent_of_the_capture_tier() {
+        assert!(!parse(&[]).unwrap().echo_cancellation);
+        let cfg = parse(&["--aec", "--chain", "none"]).unwrap();
+        assert!(cfg.echo_cancellation);
+        assert_eq!(cfg.chain, "none");
     }
 
     #[test]

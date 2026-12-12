@@ -527,7 +527,7 @@ fn an_explicit_ca_still_works() {
 fn missing_devices_do_not_block_desktop_login_or_fall_back_to_other_devices() {
     let runtime = runtime();
     let harness = Harness::start(&runtime, &[]);
-    let mut config = harness.config(&[], &harness.dir.join("offline-devices.db"));
+    let mut config = harness.config(&["--aec"], &harness.dir.join("offline-devices.db"));
     config.no_speaker = false;
     config.no_mic = false;
     config.mic = Some("id:nonexistent-test-microphone".into());
@@ -545,6 +545,7 @@ fn missing_devices_do_not_block_desktop_login_or_fall_back_to_other_devices() {
     let first = snapshots.try_recv().unwrap();
     assert_eq!(first.phase, Phase::InChannel);
     assert!(first.audio.input.is_none() && first.audio.output.is_none());
+    assert!(!first.audio.echo_cancellation && first.audio.echo_error.is_none());
     assert_eq!(first.audio.input_fault.unwrap().kind, "retrying");
     assert_eq!(first.audio.output_fault.unwrap().kind, "retrying");
     assert_eq!(summary.frames_out, 0);
@@ -554,6 +555,17 @@ fn missing_devices_do_not_block_desktop_login_or_fall_back_to_other_devices() {
 #[test]
 #[ignore = "需要支持 48 kHz 的本机扬声器"]
 fn hot_swap_output_without_leaving_channel() {
+    exercise_devices(false);
+}
+
+/// 只连接同进程回环服务器；保持静音及闭听，PTT 不按下，采集内容不进入处理链。
+#[test]
+#[ignore = "需要支持 48 kHz 的本机麦克风和扬声器"]
+fn toggle_echo_and_recover_both_devices_in_channel() {
+    exercise_devices(true);
+}
+
+fn exercise_devices(test_echo: bool) {
     use std::sync::mpsc;
     struct DeviceHost {
         commands: mpsc::Receiver<Command>,
@@ -562,8 +574,11 @@ fn hot_swap_output_without_leaving_channel() {
     impl Host for DeviceHost {
         fn state(&self, state: &StateView) {
             eprintln!(
-                "{:?} output={:?} fault={:?}",
-                state.phase, state.audio.output, state.audio.output_fault
+                "{:?} output={:?} fault={:?} aec={}",
+                state.phase,
+                state.audio.output,
+                state.audio.output_fault,
+                state.audio.echo_cancellation
             );
             let _ = self.states.send(state.clone());
         }
@@ -586,6 +601,9 @@ fn hot_swap_output_without_leaving_channel() {
     let harness = Harness::start(&runtime, &[]);
     let mut config = harness.config(&[], &harness.dir.join("switch.db"));
     config.no_speaker = false;
+    config.no_mic = !test_echo;
+    config.voice = hushsquad_client::VoiceMode::Ptt;
+    config.echo_cancellation = test_echo;
     config.probe_interval = None;
     config.run_for = Some(Duration::from_secs(35));
     let (send, commands) = mpsc::channel();
@@ -611,16 +629,51 @@ fn hot_swap_output_without_leaving_channel() {
     }
     assert_eq!(initial.phase, Phase::InChannel);
     let original = initial.audio.output.as_ref().unwrap();
+    assert_eq!(
+        initial.audio.echo_cancellation, test_echo,
+        "{:?}",
+        initial.audio
+    );
     let wait_for = |check: fn(&StateView) -> bool| loop {
         let state = next();
         assert_eq!(state.phase, Phase::InChannel);
         assert_eq!(state.self_channel, initial.self_channel);
         assert_eq!(state.self_user_id, initial.self_user_id);
-        assert!(state.muted && state.deafened && state.audio.input.is_none());
+        assert!(state.muted && state.deafened);
+        assert!(state.audio.echo_error.is_none());
+        if !test_echo {
+            assert!(state.audio.input.is_none());
+        }
+        if state.audio.input.is_none() || state.audio.output.is_none() {
+            assert!(!state.audio.echo_cancellation);
+        }
         if check(&state) {
             break state;
         }
     };
+    if test_echo {
+        for enabled in [false, true] {
+            send.send(Command::SetEchoCancellation(enabled)).unwrap();
+            let state = wait_for(|_| true);
+            assert_eq!(state.audio.echo_cancellation, enabled);
+            assert_eq!(state.audio.input, initial.audio.input);
+            assert_eq!(state.audio.output, initial.audio.output);
+            assert_eq!(state.audio.chain, initial.audio.chain);
+        }
+        send.send(Command::SetAudioDevice {
+            input: true,
+            selector: Some("id:missing-mic".into()),
+        })
+        .unwrap();
+        wait_for(|s| s.audio.input.is_none() && s.audio.input_fault.is_some());
+        send.send(Command::SetAudioDevice {
+            input: true,
+            selector: None,
+        })
+        .unwrap();
+        let recovered = wait_for(|s| s.audio.input.is_some());
+        assert!(recovered.audio.echo_cancellation);
+    }
     let select = |selector| {
         send.send(Command::SetAudioDevice {
             input: false,
@@ -649,10 +702,12 @@ fn hot_swap_output_without_leaving_channel() {
             select(other.selector.clone());
             let state = wait_for(|s| s.audio.output.is_some() && s.audio.output_fault.is_none());
             assert_eq!(state.audio.output.unwrap().name, other.name);
+            assert_eq!(state.audio.echo_cancellation, test_echo);
         }
         select(None);
         let back = wait_for(|s| s.audio.output.is_some() && s.audio.output_fault.is_none());
         assert_eq!(back.audio.output.as_ref(), Some(original));
+        assert_eq!(back.audio.echo_cancellation, test_echo);
     }
     send.send(Command::Disconnect).unwrap();
     let summary = client.join().unwrap().unwrap();

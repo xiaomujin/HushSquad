@@ -493,6 +493,17 @@ label.f { display: flex; flex-direction: column; gap: 7px; font-size: 11px; colo
 .g-h { font-size: 10.5px; letter-spacing: 0.14em; color: var(--tx3); text-transform: uppercase; }
 .field { display: grid; grid-template-columns: 132px 1fr; align-items: center; gap: 14px; }
 .field .lb { font-size: 12px; color: var(--tx2); }
+.echo-control { display: flex; align-items: center; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
+.echo-switch {
+  flex: none; width: 36px; height: 20px; border-radius: 10px; padding: 2px; cursor: pointer;
+  border: 1px solid var(--line2); background: var(--surf3); color: var(--tx2);
+}
+.echo-switch::before { content: ''; display: block; width: 14px; height: 14px; border-radius: 50%; background: currentColor; }
+.echo-switch[aria-checked='true'] { color: var(--acc); border-color: var(--acc-dim); background: var(--acc-bg); }
+.echo-switch[aria-checked='true']::before { transform: translateX(16px); }
+.echo-switch:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.echo-switch:disabled { opacity: 0.45; cursor: not-allowed; }
+.echo-error { color: var(--warn); }
 .sel {
   height: 36px; border-radius: 8px; border: 1px solid var(--line2); background: #0c1015;
   display: flex; align-items: center; gap: 9px; padding: 0 12px; font-size: 12px;

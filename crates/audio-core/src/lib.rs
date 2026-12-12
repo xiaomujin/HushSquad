@@ -25,6 +25,7 @@
 pub mod chain;
 pub mod codec;
 pub mod drift;
+pub mod echo;
 pub mod gate;
 pub mod jitter;
 pub mod mix;

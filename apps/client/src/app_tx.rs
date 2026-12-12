@@ -23,9 +23,13 @@ pub(super) enum Source {
 
 impl Source {
     /// 取一帧，附带 VAD 概率和电平。PTT 关闭时不给 DSP 输入麦克风内容。
-    fn pull(&mut self, allow_input: bool) -> Option<(audio_core::Frame, f32, f32)> {
+    fn pull(
+        &mut self,
+        allow_input: bool,
+        echo: Option<&mut crate::echo::EchoPath>,
+    ) -> Option<(audio_core::Frame, f32, f32)> {
         match self {
-            Self::Capture(capture) => capture.pull_with_input(allow_input),
+            Self::Capture(capture) => capture.pull_with_input(allow_input, echo),
             Self::Tone { tone, .. } => {
                 let frame = tone.pull();
                 let peak = frame.iter().fold(0.0_f32, |acc, s| acc.max(s.abs()));
@@ -168,6 +172,7 @@ impl App<'_> {
         // 分字段借：`source` 要可变借，其余字段各自借，这样不必复制一份计数器出来。
         let Self {
             source,
+            playout,
             client,
             tx,
             gate,
@@ -195,8 +200,17 @@ impl App<'_> {
         };
         let ptt = gate.config().mode == audio_core::VoiceMode::Ptt;
         for _ in 0..max_frames {
-            let allow_input = !ptt || (applied_ptt.held && !local.muted);
-            let Some((frame, vad, peak)) = source.pull(allow_input) else {
+            let echo = playout
+                .as_mut()
+                .map(|p| &mut p.echo)
+                .filter(|path| path.active());
+            // 不让静音期间的近端语音滞留在 AEC 的分块缓冲里。
+            let allow_input = if ptt {
+                applied_ptt.held && !local.muted
+            } else {
+                !local.muted || echo.is_none()
+            };
+            let Some((frame, vad, peak)) = source.pull(allow_input, echo) else {
                 break;
             };
             // 电平在**门控之前**取：界面上「麦克风有信号但没在发」正是门控该有的样子。

@@ -56,6 +56,7 @@ pub fn run() {
             ipc::forget_account_token,
             ipc::list_devices,
             ipc::set_audio_device,
+            ipc::set_echo_cancellation,
             ipc::selftest,
         ])
         .setup(|app| {

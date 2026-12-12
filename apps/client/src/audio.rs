@@ -38,6 +38,7 @@ use audio_io::{
     CaptureHandle, Devices, PlayoutHandle, RateRange, SampleSource, StreamEvent, StreamFormat,
 };
 
+use crate::echo::{EchoPath, RenderTap, sample_ns};
 use crate::host::AudioStreamView;
 
 /// 界面可选处理档，按当前编译的音频处理能力过滤。
@@ -165,6 +166,7 @@ impl LevelMeter {
 
 /// 把混音器包成播放回调的音源。
 struct MixerSource {
+    reference: RenderTap,
     mixer: Mixer,
     frame: Frame,
     cursor: usize,
@@ -172,9 +174,15 @@ struct MixerSource {
 }
 
 impl SampleSource for MixerSource {
+    fn begin_buffer(&mut self, playback_ns: u64) {
+        self.reference
+            .begin_buffer(playback_ns, FRAME_SAMPLES - self.cursor);
+    }
+
     fn next_sample(&mut self) -> Option<f32> {
         if self.cursor >= FRAME_SAMPLES {
             let stats = self.mixer.mix(&mut self.frame);
+            self.reference.submit(&self.frame);
             self.counters.record(stats);
             self.cursor = 0;
         }
@@ -245,15 +253,29 @@ impl Capture {
     /// 区分「说话」和「风扇」。`1.0` 表示这条链不提供 VAD（见 `Stage::process`），
     /// 那时门控退化成只看能量，不是「一直发」。
     pub fn pull(&mut self) -> Option<(Frame, f32)> {
-        self.pull_with_input(true)
+        self.pull_with_input(true, None)
             .map(|(frame, vad, _)| (frame, vad))
     }
 
-    pub(crate) fn pull_with_input(&mut self, allow_input: bool) -> Option<(Frame, f32, f32)> {
-        if !self.device.ready() {
+    pub(crate) fn pull_with_input(
+        &mut self,
+        allow_input: bool,
+        echo: Option<&mut EchoPath>,
+    ) -> Option<(Frame, f32, f32)> {
+        let queued = self.device.ring.slots();
+        if queued < FRAME_SAMPLES {
             self.starved += 1;
             return None;
         }
+        let timed_echo = echo.map(|path| {
+            let end = self
+                .device
+                .handle
+                .stats
+                .capture_end_nanos
+                .load(Ordering::Relaxed);
+            (path, end.saturating_sub(sample_ns(queued)))
+        });
         let mut frame: Frame = [0.0; FRAME_SAMPLES];
         for slot in &mut frame {
             match self.device.ring.pop() {
@@ -272,7 +294,12 @@ impl Capture {
             frame.fill(0.0);
             raw_peak
         });
-        let vad = self.chain.process(&mut frame);
+        let vad = match timed_echo {
+            Some((path, ns)) => self
+                .chain
+                .process_with_echo(&mut frame, |mic| path.process(mic, ns)),
+            None => self.chain.process(&mut frame),
+        };
         self.frames += 1;
         Some((frame, vad, unprocessed_peak.unwrap_or_else(|| peak(&frame))))
     }
@@ -342,6 +369,7 @@ fn stream_view(name: &str, format: StreamFormat) -> AudioStreamView {
 /// 下行：混音器（在播放回调里）+ 各路音源的控制端。
 pub struct Playout {
     handle: PlayoutHandle,
+    pub(crate) echo: EchoPath,
     mix: MixControl,
     counters: Arc<MixCounters>,
 }
@@ -351,7 +379,9 @@ impl Playout {
     pub fn start(device: Option<&str>, events: Sender<StreamEvent>) -> Result<Self, String> {
         let (mixer, mix) = Mixer::new();
         let counters = Arc::new(MixCounters::default());
+        let (reference, echo) = EchoPath::pair();
         let source = MixerSource {
+            reference,
             mixer,
             frame: [0.0; FRAME_SAMPLES],
             cursor: FRAME_SAMPLES,
@@ -369,6 +399,7 @@ impl Playout {
         require_48k(&handle.format, device, false, "扬声器")?;
         Ok(Self {
             handle,
+            echo,
             mix,
             counters,
         })
@@ -550,7 +581,10 @@ mod tests {
         let (mixer, control) = Mixer::new();
         control.add_track(0, Box::new(Constant(0.5))).expect("挂轨");
         let counters = Arc::new(MixCounters::default());
+        let (reference, mut echo) = EchoPath::pair();
+        echo.set_enabled(true);
         let mut source = MixerSource {
+            reference,
             mixer,
             frame: [0.0; FRAME_SAMPLES],
             cursor: FRAME_SAMPLES,
@@ -571,6 +605,10 @@ mod tests {
             1,
             "480 个样本只该触发一次 mix()"
         );
+        assert_eq!(echo.take_reference().unwrap(), [0.5; FRAME_SAMPLES]);
+        control.set_deafened(true);
+        assert_eq!(source.next_sample(), Some(0.0));
+        assert_eq!(echo.take_reference().unwrap(), [0.0; FRAME_SAMPLES]);
     }
 
     #[test]

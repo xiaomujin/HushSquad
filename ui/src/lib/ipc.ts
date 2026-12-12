@@ -149,11 +149,12 @@ export interface ConnectRequest {
   audio?: AudioSettings;
 }
 
-/** 设备可在会话中切换；处理档在下次手动连接时生效。 */
+/** 设备和回声消除可在会话中切换；处理档在下次手动连接时生效。 */
 export interface AudioSettings {
   mic: string | null;
   speaker: string | null;
   chain: string;
+  echo_cancellation: boolean;
 }
 
 export interface AudioStream {
@@ -173,6 +174,9 @@ export interface AudioStatus {
   chain: string | null;
   input_fault: AudioFault | null;
   output_fault: AudioFault | null;
+  /** 实际运行状态；设备恢复期间可能与用户偏好不同。 */
+  echo_cancellation: boolean;
+  echo_error: string | null;
 }
 
 export interface AudioDevice {
@@ -273,6 +277,7 @@ export interface Backend {
   listDevices(): Promise<AudioDevices>;
   /** 只切换一路；null 持续跟随系统默认。实际结果通过 onAudio 更新。 */
   setAudioDevice(input: boolean, selector: string | null): Promise<void>;
+  setEchoCancellation(enabled: boolean): Promise<void>;
   setVoice(settings: VoiceSettings): Promise<void>;
   /**
    * 按住 / 松开。
@@ -436,6 +441,8 @@ export class MockBackend implements Backend {
       input: mockStream(true, req.audio?.mic ?? null),
       output: mockStream(false, req.audio?.speaker ?? null),
       chain: req.audio?.chain ?? 'highpass,rnn,agc2',
+      echo_cancellation: req.audio?.echo_cancellation ?? false,
+      echo_error: null,
       input_fault: null,
       output_fault: null,
     };
@@ -593,6 +600,12 @@ export class MockBackend implements Backend {
   async setAudioDevice(input: boolean, selector: string | null): Promise<void> {
     if (!this.#sessionActive || !this.#audio) throw new Error('还没有连接');
     this.#audio = { ...this.#audio, [input ? 'input' : 'output']: mockStream(input, selector) };
+    if (!this.#reconnecting) this.#handlers?.onAudio(this.#audio);
+  }
+
+  async setEchoCancellation(enabled: boolean): Promise<void> {
+    if (!this.#sessionActive || !this.#audio) throw new Error('还没有连接');
+    this.#audio = { ...this.#audio, echo_cancellation: enabled, echo_error: null };
     if (!this.#reconnecting) this.#handlers?.onAudio(this.#audio);
   }
 

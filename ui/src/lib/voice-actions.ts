@@ -11,6 +11,22 @@ export function resetSelfPrivacy(): void {
   app.selfMute = false;
   app.deafen = false;
   app.selfPrivacyPending = false;
+  app.echoPending = false;
+}
+
+/** 离线时只保存偏好；自动重连期间仍有逻辑会话，由后端保留最新设置。 */
+export async function setEchoCancellation(enabled: boolean): Promise<void> {
+  if (app.echoPending || app.phase === 'authenticating') return;
+  const generation = connectionGeneration;
+  app.echoPending = true;
+  try {
+    if (app.phase !== 'disconnected' && app.phase !== 'error') await backend.setEchoCancellation(enabled);
+    if (generation === connectionGeneration) app.echoCancellation = enabled;
+  } catch (error) {
+    if (generation === connectionGeneration) app.notify(`切换回声消除失败：${error}`);
+  } finally {
+    if (generation === connectionGeneration) app.echoPending = false;
+  }
 }
 
 /** Update all self controls from the logical connection's acknowledged local state. */

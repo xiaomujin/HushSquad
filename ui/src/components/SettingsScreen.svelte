@@ -1,11 +1,11 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
   import { backend } from '../lib/backend';
-  import { audioFaultLabel } from '../lib/format';
+  import { audioChainLabel, audioFaultLabel } from '../lib/format';
   import type { AudioDevices, AudioStream } from '../lib/ipc';
   import AccountsPanel from './AccountsPanel.svelte';
   import { app, PERM } from '../lib/state.svelte';
-  import { changePttCapture, refreshPtt, setSelfPrivacy } from '../lib/voice-actions';
+  import { changePttCapture, refreshPtt, setEchoCancellation, setSelfPrivacy } from '../lib/voice-actions';
 
   let { onclose, ondisconnect, disconnecting }: {
     onclose: () => void;
@@ -17,7 +17,7 @@
 
   type Tier = { id: string; name: string; desc: string; latency: string };
   const tiers: Tier[] = [
-    { id: 'none', name: '直通', desc: '只做编码。用来对比、排查问题。', latency: '0 ms' },
+    { id: 'none', name: '直通', desc: '不做高通、降噪和自动增益。', latency: '0 ms' },
     { id: 'highpass,agc2', name: '高通 + AGC2', desc: '去掉低频隆隆声，把电平拉平。无降噪。', latency: '0 ms' },
     { id: 'highpass,rnn,agc2', name: '+ RNNoise', desc: '压键盘、风扇、椅擦。', latency: '10 ms' },
     { id: 'highpass,dfn3,agc2', name: '+ DFN3', desc: '质量档，跑在工作线程上。', latency: '30 + 20 ms' },
@@ -32,6 +32,16 @@
     { id: 'speaker', label: '扬声器', list: devices?.outputs ?? [], stream: app.audio?.output, fault: app.audio?.output_fault },
   ] as const);
   let switching = $state({ mic: false, speaker: false });
+  const echoStatus = $derived.by(() => {
+    if (app.phase === 'reconnecting') return '重连后生效';
+    if (!ondisconnect) return '连接后生效';
+    if (app.echoPending) return '正在切换…';
+    if (app.audio?.echo_error) return `回声消除不可用：${app.audio.echo_error}`;
+    if (app.audio?.echo_cancellation) return '已生效';
+    if (!app.echoCancellation) return '已关闭';
+    if (app.phase === 'connected') return '进入频道后生效';
+    return !app.audio?.input || !app.audio.output ? '等待音频设备' : '等待启用';
+  });
 
   async function selectDevice(id: 'mic' | 'speaker', select: HTMLSelectElement): Promise<void> {
     const selector = select.value || null;
@@ -319,6 +329,22 @@
       </div>
 
       <div class="group">
+        <div class="g-h">回声消除</div>
+        <div class="field">
+          <label class="lb" for="echo-cancellation">启用回声消除</label>
+          <div class="echo-control">
+            <button id="echo-cancellation" class="echo-switch" type="button" role="switch"
+              aria-checked={app.echoCancellation} aria-describedby="echo-status"
+              aria-label="启用回声消除" title="启用回声消除"
+              disabled={app.echoPending || disconnecting || app.phase === 'authenticating'}
+              onclick={() => void setEchoCancellation(!app.echoCancellation)}></button>
+            <span class="tiny" id="echo-status" role="status" class:echo-error={!!app.audio?.echo_error}>{echoStatus}</span>
+          </div>
+        </div>
+        <div class="tiny">外放时建议开启，使用耳机时建议关闭。{app.audio?.echo_cancellation ? '额外算法延迟约 9 ms。' : ''}</div>
+      </div>
+
+      <div class="group">
         <div class="g-h">处理档（上行）</div>
         <div class="cards">
           {#each tiers as t (t.id)}
@@ -330,7 +356,7 @@
             </button>
           {/each}
         </div>
-        <div class="tiny">本次会话处理档：{tiers.find((tier) => tier.id === app.audio?.chain)?.name ?? app.audio?.chain ?? '未启用'}。处理档在下次手动连接时生效。</div>
+        <div class="tiny">本次会话处理档：{audioChainLabel(app.audio)}。处理档在下次手动连接时生效。</div>
       </div>
 
       <div class="group">

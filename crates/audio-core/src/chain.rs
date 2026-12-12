@@ -236,14 +236,32 @@ impl Chain {
     /// `per_stage_ms` 与链路的阶段一一对应，每次调用往里累加该阶段的耗时（毫秒）。
     /// 生产路径请用 [`Chain::process`]：它不读时钟。
     pub fn process_profiled(&mut self, frame: &mut Frame, per_stage_ms: &mut [f64]) -> f32 {
-        self.process_inner(frame, Some(per_stage_ms))
+        Self::process_inner(&mut self.stages, frame, Some(per_stage_ms))
+    }
+
+    /// 双向处理独立于档位：只在前置高通之后插入，不重建下游有状态的降噪与增益。
+    /// 高通没有 VAD，概率仍取自剩余处理链。直通档也执行一次回调。
+    pub fn process_with_echo(&mut self, frame: &mut Frame, cancel: impl FnOnce(&mut Frame)) -> f32 {
+        let stages = match self.stages.as_mut_slice() {
+            [first, rest @ ..] if first.name() == StageKind::Highpass.name() => {
+                first.process(frame);
+                rest
+            }
+            all => all,
+        };
+        cancel(frame);
+        Self::process_inner(stages, frame, None)
     }
 
     /// `process` 与 `process_profiled` 的唯一实现：VAD 传播规则只写一次。
-    fn process_inner(&mut self, frame: &mut Frame, per_stage_ms: Option<&mut [f64]>) -> f32 {
+    fn process_inner(
+        stages: &mut [Box<dyn Stage>],
+        frame: &mut Frame,
+        per_stage_ms: Option<&mut [f64]>,
+    ) -> f32 {
         let mut vad = 1.0;
         let mut times = per_stage_ms;
-        for (index, stage) in self.stages.iter_mut().enumerate() {
+        for (index, stage) in stages.iter_mut().enumerate() {
             let stage_vad = match times.as_deref_mut() {
                 Some(slots) => {
                     let start = std::time::Instant::now();
@@ -290,7 +308,7 @@ impl Chain {
     /// AGC2 内部的 RNN VAD 只服务于它自己的增益决策（而且它看的是降噪后的信号，判据被
     /// 降噪器改写过）。所以链路对外暴露降噪档的 VAD，而不是最后一级的。
     pub fn process(&mut self, frame: &mut Frame) -> f32 {
-        self.process_inner(frame, None)
+        Self::process_inner(&mut self.stages, frame, None)
     }
 }
 
@@ -298,6 +316,29 @@ impl Chain {
 mod tests {
     use super::*;
     use crate::{FRAME_SAMPLES, Frame};
+
+    #[test]
+    fn echo_runs_after_highpass_and_before_denoising_without_changing_vad() {
+        for spec in ["none", "highpass,agc2", "highpass,rnn,agc2"] {
+            let desc = ChainDesc::parse(spec).unwrap();
+            let mut original = Chain::from_desc(&desc).unwrap();
+            let mut with_echo = Chain::from_desc(&desc).unwrap();
+            let mut highpass = crate::Highpass::new();
+            for _ in 0..3 {
+                let mut mic = [0.125; FRAME_SAMPLES];
+                let mut expected = mic;
+                let mut intermediate = mic;
+                if spec != "none" {
+                    highpass.process(&mut intermediate);
+                }
+                let vad = original.process(&mut expected);
+                let actual =
+                    with_echo.process_with_echo(&mut mic, |frame| assert_eq!(*frame, intermediate));
+                assert_eq!(actual, vad);
+                assert_eq!(mic, expected);
+            }
+        }
+    }
 
     #[test]
     fn none_has_zero_latency() {

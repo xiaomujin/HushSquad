@@ -25,6 +25,7 @@ cpal = "0.18"
 rtrb = "0.4"
 rubato = "5"
 nnnoiseless = "0.5"                        # 低延迟档 + VAD
+sonora = "0.3"                              # 只启用桌面回声消除（AEC3）
 sonora-agc2 = "0.3"                         # AGC2（WebRTC 移植，含 RNN VAD），BSD-3
 sonora-simd = "0.3"                         # sonora-agc2 的 SIMD 后端，需要显式选后端
 opus = "0.4"
