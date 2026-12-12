@@ -523,6 +523,143 @@ fn an_explicit_ca_still_works() {
     assert!(summary.frames_out > 0);
 }
 
+#[test]
+fn missing_devices_do_not_block_desktop_login_or_fall_back_to_other_devices() {
+    let runtime = runtime();
+    let harness = Harness::start(&runtime, &[]);
+    let mut config = harness.config(&[], &harness.dir.join("offline-devices.db"));
+    config.no_speaker = false;
+    config.no_mic = false;
+    config.mic = Some("id:nonexistent-test-microphone".into());
+    config.speaker = Some("id:nonexistent-test-speaker".into());
+    config.run_for = Some(Duration::from_millis(450));
+    let (states, snapshots) = std::sync::mpsc::channel();
+    let host = AudioHost {
+        local: Arc::default(),
+        states,
+        ptt_tick: None,
+    };
+    let summary = runtime
+        .block_on(hushsquad_client::run_with(config, Some(Box::new(host))))
+        .unwrap();
+    let first = snapshots.try_recv().unwrap();
+    assert_eq!(first.phase, Phase::InChannel);
+    assert!(first.audio.input.is_none() && first.audio.output.is_none());
+    assert_eq!(first.audio.input_fault.unwrap().kind, "retrying");
+    assert_eq!(first.audio.output_fault.unwrap().kind, "retrying");
+    assert_eq!(summary.frames_out, 0);
+}
+
+/// 只打开本机输出，不改系统端点，不发送麦克风内容。可用环境变量选第二个真实设备。
+#[test]
+#[ignore = "需要支持 48 kHz 的本机扬声器"]
+fn hot_swap_output_without_leaving_channel() {
+    use std::sync::mpsc;
+    struct DeviceHost {
+        commands: mpsc::Receiver<Command>,
+        states: mpsc::Sender<StateView>,
+    }
+    impl Host for DeviceHost {
+        fn state(&self, state: &StateView) {
+            eprintln!(
+                "{:?} output={:?} fault={:?}",
+                state.phase, state.audio.output, state.audio.output_fault
+            );
+            let _ = self.states.send(state.clone());
+        }
+        fn command(&self) -> Option<Command> {
+            self.commands.try_recv().ok()
+        }
+        fn local_settings(&self) -> Option<Arc<LocalSettings>> {
+            Some(Arc::new(LocalSettings {
+                muted: true,
+                deafened: true,
+                ..Default::default()
+            }))
+        }
+        fn meters(&self, _: &MetersView) {}
+        fn net(&self, _: &NetView) {}
+        fn accounts(&self, _: &[AccountView]) {}
+    }
+
+    let runtime = runtime();
+    let harness = Harness::start(&runtime, &[]);
+    let mut config = harness.config(&[], &harness.dir.join("switch.db"));
+    config.no_speaker = false;
+    config.probe_interval = None;
+    config.run_for = Some(Duration::from_secs(35));
+    let (send, commands) = mpsc::channel();
+    let (states, snapshots) = mpsc::channel();
+    let client = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(hushsquad_client::run_with(
+            config,
+            Some(Box::new(DeviceHost { commands, states })),
+        ))
+    });
+    let next = || {
+        snapshots
+            .recv_timeout(Duration::from_secs(5))
+            .expect("未收到设备状态")
+    };
+    let mut initial = next();
+    while initial.phase == Phase::Authenticating {
+        initial = next();
+    }
+    assert_eq!(initial.phase, Phase::InChannel);
+    let original = initial.audio.output.as_ref().unwrap();
+    let wait_for = |check: fn(&StateView) -> bool| loop {
+        let state = next();
+        assert_eq!(state.phase, Phase::InChannel);
+        assert_eq!(state.self_channel, initial.self_channel);
+        assert_eq!(state.self_user_id, initial.self_user_id);
+        assert!(state.muted && state.deafened && state.audio.input.is_none());
+        if check(&state) {
+            break state;
+        }
+    };
+    let select = |selector| {
+        send.send(Command::SetAudioDevice {
+            input: false,
+            selector,
+        })
+        .unwrap()
+    };
+    select(Some("id:no-such-output-for-hushsquad-test".to_owned()));
+    wait_for(|s| {
+        s.audio.output.is_none()
+            && s.audio
+                .output_fault
+                .as_ref()
+                .is_some_and(|f| f.kind == "retrying")
+    });
+    let other = std::env::var("HUSHSQUAD_TEST_SPEAKER").ok().map(|name| {
+        audio_io::list_devices()
+            .unwrap()
+            .outputs
+            .into_iter()
+            .find(|device| device.name == name && device.selector.is_some())
+            .expect("无法找到指定的测试设备")
+    });
+    for _ in 0..if other.is_some() { 5 } else { 1 } {
+        if let Some(other) = &other {
+            select(other.selector.clone());
+            let state = wait_for(|s| s.audio.output.is_some() && s.audio.output_fault.is_none());
+            assert_eq!(state.audio.output.unwrap().name, other.name);
+        }
+        select(None);
+        let back = wait_for(|s| s.audio.output.is_some() && s.audio.output_fault.is_none());
+        assert_eq!(back.audio.output.as_ref(), Some(original));
+    }
+    send.send(Command::Disconnect).unwrap();
+    let summary = client.join().unwrap().unwrap();
+    assert_eq!(summary.frames_out, 0);
+    assert!(summary.mix_frames > 0);
+}
+
 struct AudioHost {
     local: Arc<LocalSettings>,
     states: std::sync::mpsc::Sender<StateView>,

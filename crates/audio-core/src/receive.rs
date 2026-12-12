@@ -279,6 +279,17 @@ impl ReceivePath {
         ))
     }
 
+    /// 换播放设备时，旧回调仍拥有原来的读端。换一条空环，保留解码、抖动缓冲和统计。
+    #[must_use]
+    pub fn replace_pcm_receiver(&mut self) -> PcmReceiver {
+        let (producer, consumer) = RingBuffer::new(self.pcm.buffer().capacity());
+        self.pcm = producer;
+        PcmReceiver {
+            consumer,
+            underruns: Arc::clone(&self.pcm_underruns),
+        }
+    }
+
     /// 网络线程每 10 ms 调一次：把到齐的包塞进抖动缓冲，再从中取一帧写进 PCM 环。
     ///
     /// 会分配（neteq 解码），所以**不能在音频回调里调用**。
@@ -450,6 +461,27 @@ mod tests {
         let len = codec.encode(&tone(index), &mut packet);
         assert!(len > 0, "第 {index} 帧编码失败");
         packet[..len].to_vec()
+    }
+
+    #[test]
+    fn switching_pcm_receiver_discards_old_audio_without_resetting_the_path() {
+        let (_, mut path, mut old) = ReceivePath::new(SENDER, 16, 4).unwrap();
+        let mut frame = [0.0; FRAME_SAMPLES];
+        assert!(!old.pull_frame(&mut frame));
+        for _ in 0..FRAME_SAMPLES {
+            path.pcm.push(0.75).unwrap();
+        }
+        let mut new = path.replace_pcm_receiver();
+        assert_eq!(new.underruns(), 1);
+        assert_eq!(path.pcm.slots(), 4 * FRAME_SAMPLES);
+        for _ in 0..FRAME_SAMPLES {
+            path.pcm.push(0.25).unwrap();
+        }
+        assert!(new.pull_frame(&mut frame));
+        assert_eq!(frame, [0.25; FRAME_SAMPLES]);
+        assert!(old.pull_frame(&mut frame));
+        assert_eq!(frame, [0.75; FRAME_SAMPLES]);
+        assert!(!old.pull_frame(&mut frame));
     }
 
     #[test]

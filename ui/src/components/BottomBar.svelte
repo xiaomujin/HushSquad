@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { dbfs, levelPct } from '../lib/format';
+  import { audioFaultLabel, dbfs, levelPct } from '../lib/format';
   import { app } from '../lib/state.svelte';
   import { setSelfPrivacy } from '../lib/voice-actions';
 
@@ -35,6 +35,8 @@
     </button>
     {#if reconnecting}
       <div class="ptt-hint warn">重连中，暂不发送</div>
+    {:else if app.audio?.input_fault}
+      <div class="ptt-hint warn">麦克风{audioFaultLabel(app.audio.input_fault)}，暂不发送</div>
     {:else if selfMute}
       <div class="ptt-hint">静音优先于任何按键 · 点这里取消</div>
     {:else if app.voice.mode === 'ptt'}

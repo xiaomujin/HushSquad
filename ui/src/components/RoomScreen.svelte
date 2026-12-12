@@ -3,7 +3,7 @@
   import ChannelTree from './ChannelTree.svelte';
   import MemberArea from './MemberArea.svelte';
   import NetworkPanel from './NetworkPanel.svelte';
-  import { initial } from '../lib/format';
+  import { audioFaultLabel, initial } from '../lib/format';
   import { backend } from '../lib/backend';
   import { roleOf } from '../lib/ipc';
   import { app } from '../lib/state.svelte';
@@ -25,6 +25,8 @@
   const rtt = $derived(app.net && app.net.rtt_p50 > 0 ? `${app.net.rtt_p50.toFixed(1)} ms` : '—');
   const reconnecting = $derived(app.phase === 'reconnecting');
   const joining = $derived(app.phase === 'joining');
+  const fault = $derived(app.audio?.input_fault ?? app.audio?.output_fault);
+  const faultDevice = $derived(app.audio?.input_fault ? (app.audio.output_fault ? '音频设备' : '麦克风') : '扬声器');
 </script>
 
 <div class="app" class:panel-open={app.panelOpen} class:reconnect={reconnecting}>
@@ -41,13 +43,13 @@
     <div class="top-mid">
       {#if reconnecting}
         <span class="chip warn"><span class="dot warn"></span>重连中</span>
-      {:else if app.meters.tx}
+      {:else if app.meters.tx && !app.audio?.input_fault}
         <span class="chip live"><span class="dot ok"></span>正在发送</span>
       {:else}
         <span class="chip"><span class="dot ok"></span>已连接</span>
       {/if}
-      {#if app.audio?.input_fault || app.audio?.output_fault}
-        <button class="chip warn" onclick={onsettings}>音频流失效 · 查看设置</button>
+      {#if fault}
+        <button class="chip warn" title={fault.message} onclick={onsettings}>{faultDevice}{audioFaultLabel(fault)} · 查看设置</button>
       {/if}
       <span class="chip mono session-address" title={app.addr}>{app.addr}</span>
     </div>

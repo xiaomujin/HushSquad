@@ -55,6 +55,7 @@ pub fn run() {
             ipc::replace_certificate,
             ipc::forget_account_token,
             ipc::list_devices,
+            ipc::set_audio_device,
             ipc::selftest,
         ])
         .setup(|app| {

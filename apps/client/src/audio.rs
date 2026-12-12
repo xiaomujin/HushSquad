@@ -184,11 +184,30 @@ impl SampleSource for MixerSource {
     }
 }
 
-/// 上行：采集环 + 处理链 + 编码器。
-pub struct Capture {
+/// 设备和环可以在后台线程打开；处理链由会话线程独占。
+pub(crate) struct CaptureDevice {
     /// 必须排在最前：drop 时先停流，环再消失，避免回调往已释放的环里写。
     handle: CaptureHandle,
     ring: rtrb::Consumer<f32>,
+}
+
+impl CaptureDevice {
+    pub(crate) fn open(device: Option<&str>, events: Sender<StreamEvent>) -> Result<Self, String> {
+        let (producer, ring) = rtrb::RingBuffer::new(CAPTURE_RING_FRAMES * FRAME_SAMPLES);
+        let handle = audio_io::start_capture(device, producer, events, None, None)
+            .map_err(|e| e.to_string())?;
+        require_48k(&handle.format, device, true, "麦克风")?;
+        Ok(Self { handle, ring })
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.ring.slots() >= FRAME_SAMPLES
+    }
+}
+
+/// 上行：采集环 + 处理链 + 编码器。
+pub struct Capture {
+    pub(crate) device: CaptureDevice,
     chain: Chain,
     chain_spec: String,
     codec: OpusCodec,
@@ -203,16 +222,15 @@ impl Capture {
         chain_spec: &str,
         events: Sender<StreamEvent>,
     ) -> Result<Self, String> {
+        Self::from_device(CaptureDevice::open(device, events)?, chain_spec)
+    }
+
+    pub(crate) fn from_device(device: CaptureDevice, chain_spec: &str) -> Result<Self, String> {
         let desc = ChainDesc::parse(chain_spec).map_err(|e| e.to_string())?;
         let chain = Chain::from_desc(&desc).map_err(|e| e.to_string())?;
         let codec = OpusCodec::with_defaults().map_err(|e| e.to_string())?;
-        let (producer, ring) = rtrb::RingBuffer::new(CAPTURE_RING_FRAMES * FRAME_SAMPLES);
-        let handle = audio_io::start_capture(device, producer, events, None, None)
-            .map_err(|e| e.to_string())?;
-        require_48k(&handle.format, device, true, "麦克风")?;
         Ok(Self {
-            handle,
-            ring,
+            device,
             chain,
             chain_spec: desc.to_string(),
             codec,
@@ -232,13 +250,13 @@ impl Capture {
     }
 
     pub(crate) fn pull_with_input(&mut self, allow_input: bool) -> Option<(Frame, f32, f32)> {
-        if self.ring.slots() < FRAME_SAMPLES {
+        if !self.device.ready() {
             self.starved += 1;
             return None;
         }
         let mut frame: Frame = [0.0; FRAME_SAMPLES];
         for slot in &mut frame {
-            match self.ring.pop() {
+            match self.device.ring.pop() {
                 Ok(sample) => *slot = sample,
                 Err(_) => {
                     self.starved += 1;
@@ -262,8 +280,8 @@ impl Capture {
     /// 丢弃当前应用采集环中的样本，包括不足一帧的剩余样本。
     /// 设备或正在执行的回调可能稍后递交在此之前采集的样本。
     pub fn discard_queued(&mut self) {
-        let queued = self.ring.slots();
-        if let Ok(chunk) = self.ring.read_chunk(queued) {
+        let queued = self.device.ring.slots();
+        if let Ok(chunk) = self.device.ring.read_chunk(queued) {
             chunk.commit_all();
         }
     }
@@ -285,21 +303,25 @@ impl Capture {
         (
             self.frames,
             self.starved,
-            self.handle.stats.dropped_samples.load(Ordering::Relaxed),
-            self.handle.stats.peak(),
+            self.device
+                .handle
+                .stats
+                .dropped_samples
+                .load(Ordering::Relaxed),
+            self.device.handle.stats.peak(),
         )
     }
 
     /// 实际打开的格式。
     #[must_use]
     pub fn format(&self) -> StreamFormat {
-        self.handle.format
+        self.device.handle.format
     }
 
     /// 当前会话实际打开的设备与格式。
     #[must_use]
     pub fn stream_view(&self) -> AudioStreamView {
-        stream_view(&self.handle.device_name, self.handle.format)
+        stream_view(&self.device.handle.device_name, self.device.handle.format)
     }
 
     /// 实际运行的处理链。

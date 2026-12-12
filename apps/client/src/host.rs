@@ -317,6 +317,13 @@ pub enum Command {
     SetMute(bool),
     /// 自己闭听 / 取消。
     SetDeafen(bool),
+    /// 切换一路音频设备，不影响另一路或网络会话。
+    SetAudioDevice {
+        /// `true` 为麦克风，`false` 为扬声器。
+        input: bool,
+        /// `None` 跟随系统默认；指定设备时保留其选择器。
+        selector: Option<String>,
+    },
     /// 换说话方式与门限（`threshold_db` 是 dBFS 的整数，界面滑块给的就是整数）。
     SetVoice {
         /// 语音激活 / 按住说话 / 常开。

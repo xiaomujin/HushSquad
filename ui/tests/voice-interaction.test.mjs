@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { MockBackend } from '../src/lib/ipc.ts';
+import { audioFaultLabel } from '../src/lib/format.ts';
+import { TauriBackend } from '../src/lib/tauri-backend.ts';
 
 async function connect(backend, mode) {
   await backend.connect({
@@ -27,7 +29,7 @@ function observe(backend) {
       }
     },
     onChannels() {},
-    onAudio() {},
+    onAudio(audio) { observed.audio = audio; },
     onMembers() {},
     onNet() {},
     onPerms() {},
@@ -38,6 +40,52 @@ function observe(backend) {
 async function emitMeters() {
   await new Promise((resolve) => setTimeout(resolve, 60));
 }
+
+test('audio selection changes one stream and survives a reconnect without changing the chain', async (t) => {
+  const backend = new MockBackend();
+  t.after(() => backend.disconnect());
+  const observed = observe(backend);
+  await connect(backend, 'vad');
+  const original = observed.audio;
+  await backend.setAudioDevice(false, 'mock:headset');
+  assert.equal(observed.phase, 'in_channel');
+  assert.equal(observed.audio.output.name, '演示耳机');
+  assert.deepEqual(observed.audio.input, original.input);
+  assert.equal(observed.audio.chain, original.chain);
+  await assert.rejects(backend.setAudioDevice(true, 'mock:headset'), /不可用/);
+  assert.equal(observed.audio.output.name, '演示耳机');
+
+  const retry = backend.reconnect();
+  await backend.setAudioDevice(false, null);
+  await retry;
+  assert.deepEqual(observed.audio, original);
+  await backend.disconnect();
+  await assert.rejects(backend.setAudioDevice(true, null), /还没有连接/);
+});
+
+test('desktop sends explicit selectors and null defaults unchanged, including IPC errors', async (t) => {
+  const calls = [];
+  globalThis.window = { __TAURI_INTERNALS__: { invoke(command, args) {
+    calls.push([command, args]);
+    if (args.input) throw new Error('还没有连接');
+  } } };
+  t.after(() => { delete globalThis.window; });
+  const backend = new TauriBackend();
+  await backend.setAudioDevice(false, 'id:wasapi:output');
+  await backend.setAudioDevice(false, null);
+  await assert.rejects(backend.setAudioDevice(true, null), /还没有连接/);
+  assert.deepEqual(calls, [
+    ['set_audio_device', { input: false, selector: 'id:wasapi:output' }],
+    ['set_audio_device', { input: false, selector: null }],
+    ['set_audio_device', { input: true, selector: null }],
+  ]);
+});
+
+test('audio warnings distinguish active recovery, retry and an unavailable stream', () => {
+  assert.equal(audioFaultLabel({ kind: 'recovering' }), '恢复中');
+  assert.equal(audioFaultLabel({ kind: 'retrying' }), '自动重试中');
+  assert.equal(audioFaultLabel({ kind: 'other' }), '不可用');
+});
 
 test('privacy changed during backoff survives the first resumed media update', async (t) => {
   const backend = new MockBackend();

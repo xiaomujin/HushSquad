@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,8 @@ use tokio_rustls::client::TlsStream;
 
 #[path = "projection.rs"]
 mod projection;
+#[path = "app_audio.rs"]
+mod stream_recovery;
 #[path = "app_tx.rs"]
 mod tx;
 
@@ -43,15 +45,15 @@ use tx::{Source, TxPath};
 
 use crate::Cancellation;
 use crate::account_requests::AccountRequests;
-use crate::audio::{Capture, LevelMeter, Playout};
+use crate::audio::{Capture, CaptureDevice, LevelMeter, Playout};
 use crate::channel_edit::PendingChannelEdits;
 use crate::config::{Config, FRAME_MS};
 use crate::control::{self, Trust};
 use crate::host::{
-    AudioFaultView, AudioView, Command, Host, LocalSettings, MetersView, NetView, Phase, PttState,
-    StateView,
+    AudioView, Command, Host, LocalSettings, MetersView, NetView, Phase, PttState, StateView,
 };
 use crate::receive_track::ReceiveTrack;
+use crate::recovery::Recovery;
 
 /// 收发节奏。
 const TICK: Duration = Duration::from_millis(FRAME_MS);
@@ -209,26 +211,6 @@ impl ListPages {
     }
 }
 
-fn apply_stream_events(
-    device: &str,
-    events: &Receiver<audio_io::StreamEvent>,
-    fault: &mut Option<AudioFaultView>,
-) -> bool {
-    let mut changed = false;
-    for event in events.try_iter() {
-        if let Some(next) = AudioFaultView::from_event(&event) {
-            if fault.as_ref() != Some(&next) {
-                eprintln!("{device}音频流失效（{}）：{}", next.kind, next.message);
-                *fault = Some(next);
-                changed = true;
-            }
-        } else if let audio_io::StreamEvent::Warning { kind, message } = event {
-            eprintln!("{device}音频流警告（{kind}）：{message}");
-        }
-    }
-    changed
-}
-
 #[derive(Clone, Copy)]
 enum PeerMembership {
     Confirmed,
@@ -379,8 +361,8 @@ pub struct App<'a> {
     client: Client,
     source: Option<Source>,
     playout: Option<Playout>,
-    input_events: Receiver<audio_io::StreamEvent>,
-    output_events: Receiver<audio_io::StreamEvent>,
+    input: Recovery<CaptureDevice>,
+    output: Recovery<Playout>,
     audio: AudioView,
     /// 外壳的观察点。命令行模式下是 `None`，行为与没有它时完全一致。
     host: Option<&'a dyn Host>,
@@ -509,9 +491,6 @@ async fn run_inner(
         );
     }
 
-    let (input_tx, input_events) = channel();
-    let (output_tx, output_events) = channel();
-
     announce(host, Phase::Authenticating, None, None);
 
     let local = Arc::new(std::sync::Mutex::new(crate::local::open(
@@ -549,11 +528,23 @@ async fn run_inner(
         return Ok(Summary::default());
     }
 
-    // ---- 1. 先把音频起来：起不来就别连了 ----
+    // 桌面端允许设备暂缺，进房后可换设备。CLI 仍对错误的启动参数立即报错。
+    let (input_tx, input_events) = channel();
+    let (output_tx, output_events) = channel();
+    let mut input = Recovery::new(input_events);
+    let mut output = Recovery::new(output_events);
+    let mut audio = AudioView::default();
     let playout = if cfg.no_speaker {
         None
     } else {
-        Some(Playout::start(cfg.speaker.as_deref(), output_tx)?)
+        match Playout::start(cfg.speaker.as_deref(), output_tx) {
+            Ok(playout) => Some(playout),
+            Err(error) if host.is_some() => {
+                audio.output_fault = Some(output.retry(Instant::now(), error));
+                None
+            }
+            Err(error) => return Err(error),
+        }
     };
     // --tone 优先于麦克风：它就是为了「没有声卡也能验证链路」而存在的。
     let source = if let Some(hz) = cfg.tone {
@@ -564,11 +555,16 @@ async fn run_inner(
     } else if cfg.no_mic {
         None
     } else {
-        Some(Source::Capture(Box::new(Capture::start(
-            cfg.mic.as_deref(),
-            &cfg.chain,
-            input_tx,
-        )?)))
+        match CaptureDevice::open(cfg.mic.as_deref(), input_tx) {
+            Ok(device) => Some(Source::Capture(Box::new(Capture::from_device(
+                device, &cfg.chain,
+            )?))),
+            Err(error) if host.is_some() => {
+                audio.input_fault = Some(input.retry(Instant::now(), error));
+                None
+            }
+            Err(error) => return Err(error),
+        }
     };
     if !cfg.quiet {
         if let Some(playout) = &playout {
@@ -779,12 +775,9 @@ async fn run_inner(
         _ => None,
     };
     let chain_ms = capture.map_or(0.0, Capture::chain_latency_ms);
-    let audio = AudioView {
-        input: capture.map(Capture::stream_view),
-        output: playout.as_ref().map(Playout::stream_view),
-        chain: capture.map(|capture| capture.chain_spec().to_owned()),
-        ..AudioView::default()
-    };
+    audio.input = capture.map(Capture::stream_view);
+    audio.output = playout.as_ref().map(Playout::stream_view);
+    audio.chain = capture.map(|capture| capture.chain_spec().to_owned());
     let gate = TxGate::new(GateConfig {
         mode: cfg.voice,
         threshold_db: cfg.vad_threshold_db,
@@ -798,8 +791,8 @@ async fn run_inner(
         client,
         source,
         playout,
-        input_events,
-        output_events,
+        input,
+        output,
         audio,
         host,
         local,
@@ -940,7 +933,6 @@ impl<'a> App<'a> {
             self.late_ticks += 1;
             self.max_late_ms = self.max_late_ms.max(gap_ms);
         }
-        self.on_stream_events();
         if let Some(playout) = &self.playout {
             playout.mix().reclaim_retired();
         }
@@ -957,6 +949,7 @@ impl<'a> App<'a> {
             write_actions(writer, vec![ClientAction::Send(message)]).await?;
             self.list_pages.mark_sent(Instant::now());
         }
+        self.on_stream_events(now);
         self.sample_ptt();
         self.send_voice(udp);
         for peer in self.peers.values_mut() {
@@ -1160,34 +1153,22 @@ impl<'a> App<'a> {
             }
             // 有扬声器就把 PCM 交给混音器（外面包一层电平表，界面要「每个人多大声」）；
             // 没有就自己抽干，别让环满污染统计。
-            let (drain, meter, track) = match &self.playout {
-                Some(playout) => {
-                    let (source, meter) = crate::audio::MeteredSource::new(pcm);
-                    let settings =
-                        peer_track_settings(self.client.roster(), &self.local, sender_id);
-                    let Ok(track) =
-                        playout
-                            .mix()
-                            .add_track_with_settings(slot, Box::new(source), settings)
-                    else {
-                        return;
-                    };
-                    (None, Some(meter), Some(track))
-                }
-                None => (Some(pcm), None, None),
+            let mut peer = Peer {
+                slot: slot as u8,
+                rx,
+                drain: Some(pcm),
+                meter: None,
+                track: None,
+                membership,
             };
-            self.peers.insert(
-                sender_id,
-                Peer {
-                    slot: slot as u8,
-                    rx,
-                    drain,
-                    meter,
-                    track,
-
-                    membership,
-                },
-            );
+            if let Some(playout) = &self.playout
+                && peer
+                    .attach_output(playout.mix(), self.client.roster(), &self.local, sender_id)
+                    .is_err()
+            {
+                return;
+            }
+            self.peers.insert(sender_id, peer);
         }
         if let Some(peer) = self.peers.get_mut(&sender_id) {
             peer.rx.send(packet);
@@ -1232,14 +1213,6 @@ impl<'a> App<'a> {
         }
     }
 
-    fn on_stream_events(&mut self) {
-        let input_changed =
-            apply_stream_events("麦克风", &self.input_events, &mut self.audio.input_fault);
-        let output_changed =
-            apply_stream_events("扬声器", &self.output_events, &mut self.audio.output_fault);
-        self.dirty |= input_changed || output_changed;
-    }
-
     /// 把外壳发来的指令执行掉。每个 tick 一次，所以指令延迟上限就是一个 tick（10 ms）。
     async fn drain_commands(
         &mut self,
@@ -1247,6 +1220,9 @@ impl<'a> App<'a> {
     ) -> Result<(), String> {
         while let Some(command) = self.host.and_then(|host| host.command()) {
             match command {
+                Command::SetAudioDevice { input, selector } => {
+                    self.select_device(input, selector);
+                }
                 Command::SetMute(_) | Command::SetDeafen(_) | Command::SetUser { .. } => {
                     let mut settings = Arc::clone(&self.local);
                     Arc::make_mut(&mut settings).apply(&command);
@@ -2081,6 +2057,49 @@ mod tests {
         let stats = mixer.mix(&mut output);
         assert_eq!(stats.tracks, 1);
         assert!(output.iter().all(|&sample| sample == 0.0));
+    }
+
+    #[test]
+    fn speaker_replacement_reapplies_current_peer_preferences_on_the_first_frame() {
+        let mut client = Client::new();
+        authenticate_test_client(&mut client);
+        client.on_message(joined(0, 7, 1));
+        client.on_message(joined(0, 8, 1));
+        let (rx, pcm) = ReceiveTrack::new(108, PACKET_RING, PCM_FRAMES).unwrap();
+        let mut peer = Peer {
+            slot: 0,
+            rx,
+            drain: Some(pcm),
+            meter: None,
+            track: None,
+            membership: PeerMembership::Confirmed,
+        };
+        let mut local = LocalSettings::default();
+        let mut frame = [0.0; audio_core::FRAME_SAMPLES];
+        for (mute, volume, sounding) in [
+            (false, 100, 1),
+            (true, 100, 0),
+            (false, 0, 0),
+            (false, 50, 1),
+        ] {
+            local.users.insert(
+                8,
+                LocalPrefs {
+                    mute,
+                    volume,
+                    solo: false,
+                },
+            );
+            let (mut mixer, control) = audio_core::Mixer::new();
+            peer.attach_output(&control, client.roster(), &local, 108)
+                .unwrap();
+            let stats = mixer.mix(&mut frame);
+            assert_eq!(stats.tracks, 1);
+            assert_eq!(stats.sounding, sounding);
+            assert!(peer.meter.is_some() && peer.track.is_some() && peer.drain.is_none());
+            peer.detach_output();
+            assert!(peer.meter.is_none() && peer.track.is_none() && peer.drain.is_some());
+        }
     }
 
     #[test]

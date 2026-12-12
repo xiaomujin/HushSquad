@@ -1,3 +1,11 @@
+import type { AudioFault } from './ipc';
+
+export function audioFaultLabel(fault: AudioFault): string {
+  if (fault.kind === 'recovering') return '恢复中';
+  if (fault.kind === 'retrying') return '自动重试中';
+  return '不可用';
+}
+
 /** 头像与名字的确定性映射：同一个人每次渲染都是同一个颜色，不会闪。 */
 export function avatarClass(userId: number): string {
   return ['a1', 'a2', 'a3'][userId % 3] ?? 'a1';

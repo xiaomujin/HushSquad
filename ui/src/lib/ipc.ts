@@ -149,7 +149,7 @@ export interface ConnectRequest {
   audio?: AudioSettings;
 }
 
-/** 下次连接时选择的设备和处理档。空选择使用系统默认设备。 */
+/** 设备可在会话中切换；处理档在下次手动连接时生效。 */
 export interface AudioSettings {
   mic: string | null;
   speaker: string | null;
@@ -271,6 +271,8 @@ export interface Backend {
   /** 删除频道（连同子树，需要 PERM.MANAGE_CHANNEL）。 */
   deleteChannel(channelId: number): Promise<void>;
   listDevices(): Promise<AudioDevices>;
+  /** 只切换一路；null 持续跟随系统默认。实际结果通过 onAudio 更新。 */
+  setAudioDevice(input: boolean, selector: string | null): Promise<void>;
   setVoice(settings: VoiceSettings): Promise<void>;
   /**
    * 按住 / 松开。
@@ -343,6 +345,22 @@ const CHANNELS: Channel[] = [
 
 const SELF = 1;
 
+const mockDevices: AudioDevices = {
+  inputs: [{ name: '演示麦克风', selector: 'mock:mic', is_default: true, rates: '48 kHz', supports_48k: true }],
+  outputs: [
+    { name: '演示扬声器', selector: 'mock:speaker', is_default: true, rates: '48 kHz', supports_48k: true },
+    { name: '演示耳机', selector: 'mock:headset', is_default: false, rates: '48 kHz', supports_48k: true },
+  ],
+  available_chains: ['none', 'highpass,agc2', 'highpass,rnn,agc2'],
+};
+
+function mockStream(input: boolean, selector: string | null): AudioStream {
+  const devices = input ? mockDevices.inputs : mockDevices.outputs;
+  const device = devices.find((d) => selector === null ? d.is_default : d.selector === selector);
+  if (!device) throw new Error('所选设备不可用');
+  return { name: device.name, sample_rate: 48000, channels: input ? 1 : 2 };
+}
+
 /** 同级排序：与 `buildTree` 同一条规则（先 position，再名字）。 */
 const byPosition = (a: Channel, b: Channel): number =>
   (a.position - b.position) || a.name.localeCompare(b.name);
@@ -366,6 +384,7 @@ export class MockBackend implements Backend {
   #sessionGeneration = 0;
   #timers: ReturnType<typeof setInterval>[] = [];
   #voice: VoiceSettings = { mode: 'vad', threshold_db: -38, preroll_frames: 3 };
+  #audio: AudioStatus | null = null;
   #ptt = false;
   #pttCapturing = false;
   #sessionActive = false;
@@ -413,13 +432,14 @@ export class MockBackend implements Backend {
     // Mock 里自己是服主：这样评审时能看见管理面板与右键菜单。
     this.#handlers?.onPerms(this.#accountPerms.get(SELF) ?? 511);
     this.#handlers?.onPhase('connected');
-    this.#handlers?.onAudio({
-      input: { name: '演示麦克风', sample_rate: 48000, channels: 1 },
-      output: { name: '演示扬声器', sample_rate: 48000, channels: 2 },
+    this.#audio = {
+      input: mockStream(true, req.audio?.mic ?? null),
+      output: mockStream(false, req.audio?.speaker ?? null),
       chain: req.audio?.chain ?? 'highpass,rnn,agc2',
       input_fault: null,
       output_fault: null,
-    });
+    };
+    this.#handlers?.onAudio(this.#audio);
     this.#handlers?.onChannels(this.#channels, 0);
     this.#handlers?.onMembers(this.#members, SELF);
     this.#handlers?.onNet(this.#net);
@@ -567,11 +587,13 @@ export class MockBackend implements Backend {
   }
 
   async listDevices(): Promise<AudioDevices> {
-    return {
-      inputs: [{ name: '演示麦克风', selector: 'mock:mic', is_default: true, rates: '48 kHz', supports_48k: true }],
-      outputs: [{ name: '演示扬声器', selector: 'mock:speaker', is_default: true, rates: '48 kHz', supports_48k: true }],
-      available_chains: ['none', 'highpass,agc2', 'highpass,rnn,agc2'],
-    };
+    return structuredClone(mockDevices);
+  }
+
+  async setAudioDevice(input: boolean, selector: string | null): Promise<void> {
+    if (!this.#sessionActive || !this.#audio) throw new Error('还没有连接');
+    this.#audio = { ...this.#audio, [input ? 'input' : 'output']: mockStream(input, selector) };
+    if (!this.#reconnecting) this.#handlers?.onAudio(this.#audio);
   }
 
   async setVoice(settings: VoiceSettings): Promise<void> {
@@ -592,6 +614,7 @@ export class MockBackend implements Backend {
     if (generation !== this.#sessionGeneration) return;
     this.#reconnecting = false;
     this.#handlers?.onPhase('in_channel');
+    if (this.#audio) this.#handlers?.onAudio(this.#audio);
   }
 
   #canUsePtt(): boolean {

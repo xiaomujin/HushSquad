@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
   import { backend } from '../lib/backend';
+  import { audioFaultLabel } from '../lib/format';
   import type { AudioDevices, AudioStream } from '../lib/ipc';
   import AccountsPanel from './AccountsPanel.svelte';
   import { app, PERM } from '../lib/state.svelte';
@@ -25,23 +26,57 @@
   let devices = $state<AudioDevices | null>(null);
   let deviceError = $state('');
   let scanningDevices = $state(false);
+  let scanId = 0;
+  const directions = $derived([
+    { id: 'mic', label: '麦克风', list: devices?.inputs ?? [], stream: app.audio?.input, fault: app.audio?.input_fault },
+    { id: 'speaker', label: '扬声器', list: devices?.outputs ?? [], stream: app.audio?.output, fault: app.audio?.output_fault },
+  ] as const);
+  let switching = $state({ mic: false, speaker: false });
 
-  async function refreshDevices(): Promise<void> {
-    if (scanningDevices) return;
-    scanningDevices = true;
-    deviceError = '';
+  async function selectDevice(id: 'mic' | 'speaker', select: HTMLSelectElement): Promise<void> {
+    const selector = select.value || null;
+    switching[id] = true;
     try {
-      devices = await backend.listDevices();
+      if (ondisconnect) await backend.setAudioDevice(id === 'mic', selector);
+      app[id] = selector;
     } catch (error) {
-      devices = null;
-      deviceError = String(error);
+      select.value = app[id] ?? '';
+      app.notify(`切换${id === 'mic' ? '麦克风' : '扬声器'}失败：${error}`);
     } finally {
-      scanningDevices = false;
+      switching[id] = false;
     }
   }
 
+  async function refreshDevices(): Promise<void> {
+    const scan = ++scanId;
+    scanningDevices = true;
+    deviceError = '';
+    try {
+      const result = await backend.listDevices();
+      if (scan === scanId) devices = result;
+    } catch (error) {
+      if (scan === scanId) deviceError = String(error);
+    } finally {
+      if (scan === scanId) scanningDevices = false;
+    }
+  }
+
+  // 房间快照会反复替换 audio；只在选择或实际设备变化时重新枚举。
+  const deviceKey = $derived(app.settingsTab === 'audio'
+    ? JSON.stringify([app.mic, app.speaker, app.audio?.input?.name, app.audio?.output?.name]) : null);
   $effect(() => {
-    if (app.settingsTab === 'audio') untrack(() => void refreshDevices());
+    if (deviceKey === null) return;
+    let timer: ReturnType<typeof setTimeout>;
+    function scheduleScan() {
+      clearTimeout(timer);
+      timer = setTimeout(() => void refreshDevices(), 150);
+    }
+    scheduleScan();
+    navigator.mediaDevices?.addEventListener('devicechange', scheduleScan);
+    return () => {
+      clearTimeout(timer);
+      navigator.mediaDevices?.removeEventListener('devicechange', scheduleScan);
+    };
   });
 
   function describeStream(stream: AudioStream | null | undefined): string {
@@ -173,7 +208,7 @@
   const gate = $derived(app.meters.gate ?? false);
   const transmitStatus = $derived(
     app.phase === 'reconnecting' ? '重连中 · 未发送'
-      : app.audio?.input_fault ? '麦克风故障 · 未发送'
+      : app.audio?.input_fault ? `麦克风${audioFaultLabel(app.audio.input_fault)} · 未发送`
         : !app.canSetSelfPrivacy ? '未连接'
           : app.selfMute ? '已静音 · 未发送'
             : app.meters.tx ? '正在发送'
@@ -234,9 +269,8 @@
 
       <div class="group">
         <div class="g-h">设备</div>
-        {#each [{ id: 'mic', label: '麦克风', list: devices?.inputs ?? [], stream: app.audio?.input, fault: app.audio?.input_fault },
-                { id: 'speaker', label: '扬声器', list: devices?.outputs ?? [], stream: app.audio?.output, fault: app.audio?.output_fault }] as direction (direction.id)}
-          {@const selector = direction.id === 'mic' ? app.mic : app.speaker}
+        {#each directions as direction (direction.id)}
+          {@const selector = app[direction.id]}
           {@const systemDefault = direction.list.find((device) => device.is_default)}
           <div class="field">
             <label class="lb" for={direction.id}>{direction.label}</label>
@@ -244,15 +278,12 @@
               class="sel"
               id={direction.id}
               value={selector ?? ''}
-              onchange={(event) => {
-                const value = event.currentTarget.value || null;
-                if (direction.id === 'mic') app.mic = value;
-                else app.speaker = value;
-              }}
+              disabled={switching[direction.id] || disconnecting || app.phase === 'authenticating'}
+              onchange={(event) => void selectDevice(direction.id, event.currentTarget)}
             >
               <option value="">系统默认{systemDefault ? ` · ${systemDefault.name}` : ''}</option>
               {#if selector && !direction.list.some((device) => device.selector === selector)}
-                <option value={selector} disabled>已选设备当前不可用</option>
+                <option value={selector} disabled>{devices ? '已选设备当前不可用' : '已选设备'}</option>
               {/if}
               {#each direction.list as device}
                 <option value={device.selector ?? ''} disabled={!device.selector || !device.supports_48k}>
@@ -264,11 +295,13 @@
           <div class="field">
             <span class="lb"></span>
             <div class="tiny">
-              本次会话：{describeStream(direction.stream)}
               {#if direction.fault}
-                <div class="warn" role="alert">设备流失效：{direction.fault.message}。请选择可用设备。</div>
-              {:else if devices && selector && !direction.list.some((device) => device.selector === selector && device.supports_48k)}
-                <div class="warn" role="status">已选设备不可用。请选择系统默认或其他可用设备。</div>
+                <div class="warn" role="status">{direction.label}{audioFaultLabel(direction.fault)}：{direction.fault.message}</div>
+              {:else}
+                本次会话：{describeStream(direction.stream)}
+                {#if devices && !scanningDevices && !deviceError && selector && !direction.list.some((device) => device.selector === selector && device.supports_48k)}
+                  <div class="warn" role="status">已选设备不可用。请选择系统默认或其他可用设备。</div>
+                {/if}
               {/if}
             </div>
           </div>
@@ -281,8 +314,7 @@
           {#if deviceError}<span class="tiny warn" role="alert">枚举设备失败：{deviceError}</span>{/if}
         </div>
         <div class="tiny">
-          设备需要支持 48 kHz。设备和处理档选项在下次手动连接时生效。
-          {#if ondisconnect}选择完成后，在右上角断开，再返回连接页重新连接。{/if}
+          设备需支持 48 kHz。{app.phase === 'reconnecting' ? '重连后使用所选设备。' : ondisconnect ? '更换设备立即生效。' : ''}
         </div>
       </div>
 
@@ -298,7 +330,7 @@
             </button>
           {/each}
         </div>
-        <div class="tiny">本次会话处理档：{tiers.find((tier) => tier.id === app.audio?.chain)?.name ?? app.audio?.chain ?? '未启用'}。</div>
+        <div class="tiny">本次会话处理档：{tiers.find((tier) => tier.id === app.audio?.chain)?.name ?? app.audio?.chain ?? '未启用'}。处理档在下次手动连接时生效。</div>
       </div>
 
       <div class="group">

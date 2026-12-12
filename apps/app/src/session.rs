@@ -190,22 +190,42 @@ impl PttInput {
 /// 的情况下也能看这条会话死没死。
 struct Bridge {
     events: Channel<Event>,
-    commands: Mutex<VecDeque<Command>>,
-    voice: Mutex<Option<Command>>,
+    commands: Mutex<PendingCommands>,
     local: SharedLocalSettings,
     ptt: Arc<PttInput>,
     cancellation: Cancellation,
 }
 
-impl Bridge {
-    fn push(&self, command: Command) {
-        let Ok(mut queue) = self.commands.lock() else {
-            return;
-        };
-        if queue.len() >= COMMAND_QUEUE {
-            queue.pop_front();
+/// 普通队列满时仍要保留每路最新选择。切回系统默认也是一条指令。
+#[derive(Default)]
+struct PendingCommands {
+    queue: VecDeque<Command>,
+    voice: Option<Command>,
+    mic: Option<Command>,
+    speaker: Option<Command>,
+}
+
+impl PendingCommands {
+    fn push(&mut self, command: Command) {
+        match command {
+            Command::SetVoice { .. } => self.voice = Some(command),
+            Command::SetAudioDevice { input: true, .. } => self.mic = Some(command),
+            Command::SetAudioDevice { input: false, .. } => self.speaker = Some(command),
+            _ => {
+                if self.queue.len() >= COMMAND_QUEUE {
+                    self.queue.pop_front();
+                }
+                self.queue.push_back(command);
+            }
         }
-        queue.push_back(command);
+    }
+
+    fn pop(&mut self) -> Option<Command> {
+        self.voice
+            .take()
+            .or_else(|| self.mic.take())
+            .or_else(|| self.speaker.take())
+            .or_else(|| self.queue.pop_front())
     }
 }
 
@@ -333,10 +353,11 @@ impl Host for HostRef {
     }
 
     fn command(&self) -> Option<Command> {
-        if let Some(command) = self.bridge.voice.lock().ok()?.take() {
-            return Some(command);
-        }
-        self.bridge.commands.lock().ok()?.pop_front()
+        self.bridge
+            .commands
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pop()
     }
 }
 
@@ -360,8 +381,7 @@ impl Session {
     ) -> Result<Self, String> {
         let bridge = Arc::new(Bridge {
             events,
-            commands: Mutex::new(VecDeque::new()),
-            voice: Mutex::default(),
+            commands: Mutex::default(),
             local,
             ptt: Arc::default(),
             cancellation: Cancellation::default(),
@@ -422,14 +442,12 @@ impl Session {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             Arc::make_mut(&mut local).apply(&command);
-        } else if matches!(command, Command::SetVoice { .. }) {
-            *self
-                .bridge
-                .voice
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(command);
         } else {
-            self.bridge.push(command);
+            self.bridge
+                .commands
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(command);
         }
     }
 
@@ -459,6 +477,32 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_queue_keeps_latest_device_per_direction() {
+        let mut commands = PendingCommands::default();
+        for (input, selector) in [(false, Some("old")), (true, Some("mic")), (false, None)] {
+            commands.push(Command::SetAudioDevice {
+                input,
+                selector: selector.map(str::to_owned),
+            });
+        }
+        for _ in 0..=COMMAND_QUEUE {
+            commands.push(Command::JoinChannel(1));
+        }
+        assert!(matches!(
+            commands.pop(),
+            Some(Command::SetAudioDevice { input: true, selector: Some(id) }) if id == "mic"
+        ));
+        assert!(matches!(
+            commands.pop(),
+            Some(Command::SetAudioDevice {
+                input: false,
+                selector: None
+            })
+        ));
+        assert!(matches!(commands.pop(), Some(Command::JoinChannel(1))));
+    }
 
     #[test]
     fn replacing_a_binding_clears_hold_and_ignores_late_events() {

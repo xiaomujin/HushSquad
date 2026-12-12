@@ -16,6 +16,7 @@
 //! | `set_ptt`（按住 / 松开按键） | 真的（同上）。真机上由全局热键直接驱动，见 `ptt.rs` |
 //! | `ptt_settings` / `set_ptt_key`（按键绑定） | 真的（全局热键 + 落进本地库） |
 //! | `list_devices` | 真的（cpal 枚举 + 采样率区间） |
+//! | `set_audio_device` | 只切换指定方向，自动重连沿用最新选择 |
 //! | `selftest` | **还没有**：返回一条明确的错误，不假装在测 |
 
 use std::sync::{Arc, Mutex};
@@ -55,6 +56,8 @@ struct Connection {
     signals: Arc<supervisor::Signals>,
     session: Option<Session>,
     local: Option<SharedLocalSettings>,
+    mic: Option<String>,
+    speaker: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -64,6 +67,22 @@ pub struct SelfPrivacy {
 }
 
 impl Connection {
+    fn set_audio_device(&mut self, input: bool, selector: Option<String>) -> Result<(), String> {
+        if self.local.is_none() || self.signals.stopping() {
+            return Err("还没有连接".to_owned());
+        }
+        let selector = selector.filter(|value| !value.is_empty());
+        if input {
+            self.mic.clone_from(&selector);
+        } else {
+            self.speaker.clone_from(&selector);
+        }
+        if let Some(session) = self.session.as_ref().filter(|s| !s.is_finished()) {
+            session.send(Command::SetAudioDevice { input, selector });
+        }
+        Ok(())
+    }
+
     fn set_privacy(&self, mute: Option<bool>, deafen: Option<bool>) -> Result<SelfPrivacy, String> {
         let local = self
             .local
@@ -192,6 +211,8 @@ impl AppState {
             return Ok(None);
         }
         voice.apply(&mut cfg);
+        cfg.mic.clone_from(&slot.mic);
+        cfg.speaker.clone_from(&slot.speaker);
         let session = Session::start(cfg, events, app, Arc::clone(signals), local)?;
         let watcher = session.watcher();
         slot.session = Some(session);
@@ -378,6 +399,8 @@ pub async fn connect(
         *voice = ActiveVoiceSettings::from(&cfg);
         slot.signals = Arc::clone(&signals);
         slot.local = None;
+        slot.mic.clone_from(&cfg.mic);
+        slot.speaker.clone_from(&cfg.speaker);
         let session = Session::start(
             cfg,
             events,
@@ -783,6 +806,20 @@ pub fn forget_account_token(addr: String, username: String) -> Result<bool, Stri
 
 // ---------------------------------------------------------------- 设备
 
+/// 与重连共用连接锁：切换要么进入启动配置，要么发给新会话。
+#[tauri::command]
+pub fn set_audio_device(
+    state: State<'_, AppState>,
+    input: bool,
+    selector: Option<String>,
+) -> Result<(), String> {
+    state
+        .connection
+        .lock()
+        .map_err(|_| "会话状态锁中毒".to_owned())?
+        .set_audio_device(input, selector)
+}
+
 /// 一个音频设备。
 #[derive(Debug, Serialize)]
 pub struct Device {
@@ -908,6 +945,25 @@ mod tests {
         assert_eq!(cfg.user, "alice");
         assert!(!cfg.is_anonymous());
         assert!(!cfg.prompt_password);
+    }
+
+    #[test]
+    fn device_selection_during_backoff_keeps_the_other_direction() {
+        let mut connection = Connection {
+            local: Some(SharedLocalSettings::default()),
+            speaker: Some("id:old".to_owned()),
+            ..Connection::default()
+        };
+        connection
+            .set_audio_device(true, Some("id:mic".to_owned()))
+            .unwrap();
+        assert_eq!(connection.speaker.as_deref(), Some("id:old"));
+        connection.set_audio_device(false, None).unwrap();
+        assert_eq!(connection.speaker, None);
+        assert_eq!(connection.mic.as_deref(), Some("id:mic"));
+        connection.signals.stop();
+        assert!(connection.set_audio_device(true, None).is_err());
+        assert_eq!(connection.mic.as_deref(), Some("id:mic"));
     }
 
     #[test]

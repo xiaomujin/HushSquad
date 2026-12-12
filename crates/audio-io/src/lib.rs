@@ -245,6 +245,9 @@ pub fn wall_nanos() -> u64 {
 /// 我们按 10 ms 缓冲算，500 ms 已经落后 50 个缓冲；再等下去只是让用户多听半秒静音。
 pub const CALLBACK_STALL_MS: u64 = 500;
 
+/// 冷启动（尤其是从省电状态唤醒设备）比运行中相邻的两次回调慢得多。
+pub const FIRST_CALLBACK_MS: u64 = 2_000;
+
 /// `last` 之后过了 `now`，是否已经算停滞。
 #[must_use]
 pub fn is_stalled(last_nanos: u64, now_nanos: u64) -> bool {
@@ -254,6 +257,8 @@ pub fn is_stalled(last_nanos: u64, now_nanos: u64) -> bool {
 /// 看门狗与回调之间共享的状态。
 #[derive(Debug)]
 struct WatchdogShared {
+    /// 在 play 成功之后才开始计算首帧超时，不把驱动建流耗时计入。
+    started: std::sync::OnceLock<u64>,
     /// 最近一次回调的时刻（`wall_nanos`）。
     last_nanos: AtomicU64,
     /// 监视线程该退出了。
@@ -276,7 +281,8 @@ impl Watchdog {
     /// 起一条监视线程；`stream` 只用于日志里区分采集/播放。
     fn start(events: Sender<StreamEvent>, stream: &'static str) -> Self {
         let shared = Arc::new(WatchdogShared {
-            last_nanos: AtomicU64::new(wall_nanos()),
+            started: std::sync::OnceLock::new(),
+            last_nanos: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             reported: AtomicBool::new(false),
         });
@@ -291,16 +297,23 @@ impl Watchdog {
                     if watched.stopped.load(Ordering::Relaxed) {
                         return;
                     }
+                    let Some(&start) = watched.started.get() else {
+                        continue;
+                    };
                     let last = watched.last_nanos.load(Ordering::Relaxed);
                     let now = wall_nanos();
-                    if is_stalled(last, now) {
+                    let (last, limit) = if last == 0 {
+                        (start, FIRST_CALLBACK_MS)
+                    } else {
+                        (last, CALLBACK_STALL_MS)
+                    };
+                    if now.saturating_sub(last) > limit * 1_000_000 {
                         if !watched.reported.swap(true, Ordering::Relaxed) {
                             let idle_ms = (now - last) / 1_000_000;
                             let _ = events.send(StreamEvent::Fatal {
                                 kind: "stalled".to_owned(),
                                 message: format!(
-                                    "{stream} 回调已停滞 {idle_ms} ms（阈值 {CALLBACK_STALL_MS} ms）：\
-                                     设备多半已被拔掉，或驱动接受流却不再消费"
+                                    "{stream}回调已停滞 {idle_ms} ms（阈值 {limit} ms）"
                                 ),
                             });
                         }
@@ -312,6 +325,10 @@ impl Watchdog {
             })
             .ok();
         Self { shared, join }
+    }
+
+    fn arm(&self) {
+        self.shared.started.get_or_init(wall_nanos);
     }
 
     /// 回调里调一次，代价是一次 QPC 读（与时间戳通道同源，无分配、无锁）。
@@ -748,6 +765,7 @@ fn start_capture_impl(
         .play()
         .map_err(|e| AudioIoError::Stream(e.to_string()))?;
 
+    watchdog.arm();
     Ok(CaptureHandle {
         stream,
         device_name: device.to_string(),
@@ -992,6 +1010,7 @@ pub fn start_playout_source(
         .play()
         .map_err(|e| AudioIoError::Stream(e.to_string()))?;
 
+    watchdog.arm();
     Ok(PlayoutHandle {
         stream,
         device_name: device.to_string(),
@@ -1097,7 +1116,8 @@ mod tests {
     #[test]
     fn watchdog_reports_a_stalled_stream() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let _watchdog = Watchdog::start(sender, "测试");
+        let watchdog = Watchdog::start(sender, "测试");
+        watchdog.arm();
         let event = receiver
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("回调一直没来，看门狗应当报一条事件");
@@ -1111,6 +1131,7 @@ mod tests {
     fn watchdog_stays_quiet_while_callbacks_keep_coming() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let watchdog = Watchdog::start(sender, "测试");
+        watchdog.arm();
         for _ in 0..12 {
             Watchdog::touch(&watchdog.shared);
             std::thread::sleep(std::time::Duration::from_millis(50));
