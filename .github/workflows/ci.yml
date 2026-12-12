@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -15,21 +19,35 @@ jobs:
   gate:
     name: 门禁（fmt / clippy / test / deny / 依赖纯净）
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-deny
 
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: 许可证 / advisory / 来源 / 禁用 crate
+        run: cargo deny --locked check
+
+      - name: audio-core 依赖纯净断言
+        run: |
+          tree=$(cargo tree --locked -p audio-core --edges normal)
+          if grep -Eq 'tokio|axum|tower|hyper' <<< "$tree"; then
+            echo "FAIL: audio-core 引入了网络运行时依赖，实时链路必须保持纯净" >&2
+            exit 1
+          fi
+
       - name: 系统依赖（ALSA 与 Opus 构建）
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev cmake pkg-config
-
-      - name: rustfmt
-        run: cargo fmt --all -- --check
 
       - name: clippy（-D warnings）
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
@@ -46,17 +64,6 @@ jobs:
       - name: Linux 安装路径回归
         run: bash deploy/test-install.sh
 
-      - name: 许可证 / advisory / 来源 / 禁用 crate
-        run: cargo deny check
-
-      - name: audio-core 依赖纯净断言
-        run: |
-          tree=$(cargo tree --locked -p audio-core --edges normal)
-          if grep -Eq 'tokio|axum|tower|hyper' <<< "$tree"; then
-            echo "FAIL: audio-core 引入了网络运行时依赖，实时链路必须保持纯净" >&2
-            exit 1
-          fi
-
   desktop:
     name: 桌面与前端（${{ matrix.os }}）
     strategy:
@@ -64,20 +71,23 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/app -> target
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 10
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
 
@@ -101,8 +111,11 @@ jobs:
   dfn3:
     name: DFN3 特性门禁
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

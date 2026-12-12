@@ -36,16 +36,28 @@ jobs:
   package:
     name: 打包（${{ github.event_name == 'workflow_dispatch' && '手动' || github.ref_name }}）
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: 版本号
         id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          v="${{ inputs.version }}"
-          if [ -z "$v" ]; then
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            v="${GITHUB_REF_NAME#server-v}"
+          elif [[ -n "$INPUT_VERSION" ]]; then
+            v="$INPUT_VERSION"
+          else
             v="0.0.0-g$(git rev-parse --short HEAD)"
+          fi
+          if [[ ! "$v" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || ! git check-ref-format "refs/tags/server-v$v"; then
+            echo '::error::版本号无效，请使用类似 1.2.3 或 1.2.3-rc.1 的版本号。'
+            exit 1
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "本次版本：$v"
@@ -66,7 +78,7 @@ jobs:
           key: ${{ env.TARGET }}
 
       - name: 编译（release）
-        run: cargo build --release -p hushsquad-server --target "$TARGET"
+        run: cargo build --release --locked -p hushsquad-server --target "$TARGET"
 
       # 静态链接是这份包的全部价值：动态链接的话，目标机缺库就白打。
       - name: 验证是静态二进制
@@ -111,25 +123,29 @@ jobs:
           echo "OK：能起服务、能打横幅"
 
       - name: 组装发布包
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
           bash scripts/package-server.sh \
             "target/$TARGET/release/hushsquad-server" \
             "$TARGET" \
-            "${{ steps.ver.outputs.version }}" \
+            "$VERSION" \
             dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hushsquad-server-${{ steps.ver.outputs.version }}-${{ env.TARGET }}
           path: dist/*.tar.gz*
+          compression-level: 0
           if-no-files-found: error
           retention-days: 90
 
       # Release 是给「不登录 GitHub 也能下载」用的：artifact 要登录才能下。
       - name: 发布到 Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: server-v${{ steps.ver.outputs.version }}
+          target_commitish: ${{ github.sha }}
           name: 服务器包 v${{ steps.ver.outputs.version }}
           body: |
             Linux 服务器端发布包（静态 musl，x86_64）。
