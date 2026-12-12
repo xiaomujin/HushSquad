@@ -261,7 +261,6 @@
       <button
         class="it"
         class:on={app.settingsTab === 'server'}
-        class:off={!canAdmin}
         title={canAdmin ? '' : '需要管理员权限'}
         disabled={!canAdmin}
         onclick={() => (app.settingsTab = 'server')}

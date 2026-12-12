@@ -5,6 +5,7 @@
    ============================================================ */
 
 :root {
+  color-scheme: dark;
   --bg: #0b0e11;
   --win: #10141a;
   --surf: #151a20;
@@ -13,8 +14,8 @@
   --line: #242c36;
   --line2: #2e3844;
   --tx: #e8ecf1;
-  --tx2: #98a3b0;
-  --tx3: #68727f;
+  --tx2: #b0bdcc;
+  --tx3: #8b98a8;
   --acc: #5fe3a1;
   --acc-dim: #2b6b4d;
   --acc-bg: rgba(95, 227, 161, 0.12);
@@ -44,8 +45,15 @@ body {
   user-select: none;
 }
 
+/* WebView2 的原生控件有自己的前景色，不能只给 body 设色。 */
+button, input, select, textarea, option { color: inherit; }
+option { background-color: var(--surf); }
+select:disabled, option:disabled { color: var(--tx3); cursor: not-allowed; }
+::placeholder { color: var(--tx3); opacity: 1; }
+
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .tiny { font-size: 10.5px; color: var(--tx3); line-height: 1.6; }
+.tiny.warn, .tiny .warn { color: var(--warn); }
 
 /* ---------- 窗口骨架 ---------- */
 .app {
@@ -297,7 +305,8 @@ input[type='range']::-webkit-slider-thumb:hover { background: var(--tx); }
   box-shadow: 0 0 0 3px rgba(95, 227, 161, 0.14), 0 8px 24px rgba(95, 227, 161, 0.18);
 }
 .ptt.on .vad { background: #07130d; box-shadow: 0 0 0 3px rgba(7, 19, 13, 0.16); }
-.ptt.off { opacity: 0.45; cursor: not-allowed; }
+.ptt.off { color: var(--tx3); }
+.ptt:disabled { cursor: not-allowed; }
 .ptt-hint { font-size: 10.5px; color: var(--tx3); }
 .ptt-hint.warn { color: var(--warn); }
 .ptt-hint kbd {
@@ -344,12 +353,10 @@ input[type='range']::-webkit-slider-thumb:hover { background: var(--tx); }
   font: inherit; font-size: 11px; height: 28px; padding: 0 10px; border-radius: 6px;
   cursor: pointer; color: var(--tx2); background: var(--surf2); border: 1px solid var(--line);
 }
-.btn:hover { color: var(--tx); border-color: var(--line2); }
+.btn:where(:enabled):hover { color: var(--tx); border-color: var(--line2); }
+.btn:disabled { color: var(--tx3); cursor: not-allowed; }
 /* 正在「等按键」的那颗按钮：与底栏的「开着」用同一套强调色。 */
 .btn.on { color: var(--acc); border-color: var(--acc-dim); background: var(--acc-bg); }
-/* 还没接上的按钮：能看见、点不动、看得出为什么（旁边一定有说明）。 */
-.btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.btn:disabled:hover { color: var(--tx2); border-color: var(--line); }
 .btns { display: flex; gap: 7px; }
 
 /* ---------- 重连横幅 ---------- */
@@ -456,8 +463,7 @@ label.f { display: flex; flex-direction: column; gap: 7px; font-size: 11px; colo
   font: inherit; text-align: left; width: 100%; border: 0; cursor: pointer;
   background: transparent;
 }
-.set-nav .it.off { color: var(--tx3); cursor: not-allowed; }
-.set-nav .it:disabled { opacity: 0.5; cursor: default; }
+.set-nav .it:disabled { color: var(--tx3); cursor: not-allowed; }
 
 /* 权限面板的账号表。数字列用等宽，角色下拉跟着表格走。 */
 .acct { width: 100%; max-width: 640px; border-collapse: collapse; font-size: 12px; }
@@ -468,9 +474,10 @@ label.f { display: flex; flex-direction: column; gap: 7px; font-size: 11px; colo
 .acct td { padding: 6px 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.04); }
 .acct tr.focus td { background: var(--surf2); }
 .acct select {
-  font: inherit; font-size: 12px; color: var(--tx); background: var(--surf2);
-  border: 1px solid var(--line); border-radius: 5px; padding: 3px 6px; cursor: pointer;
+  font: inherit; font-size: 12px; background: var(--surf2);
+  border: 1px solid var(--line); border-radius: 5px; padding: 3px 6px;
 }
+.acct select:enabled { cursor: pointer; }
 /* 设置页的「现在」那一行：VAD 概率条。宽度由行内 style 给（0–100%）。 */
 .vad-bar {
   width: 180px; height: 6px; border-radius: 3px;
@@ -485,7 +492,7 @@ label.f { display: flex; flex-direction: column; gap: 7px; font-size: 11px; colo
   font-size: 12.5px; color: var(--tx2); cursor: pointer;
 }
 .set-nav .it.on { background: var(--surf2); color: var(--tx); box-shadow: inset 2px 0 0 var(--acc); }
-.set-nav .it:hover { background: var(--surf); color: var(--tx); }
+.set-nav .it:enabled:hover { background: var(--surf); color: var(--tx); }
 .set-main { padding: 24px 32px; display: flex; flex-direction: column; gap: 18px; overflow-y: auto; }
 .set-main h2 { font-size: 16px; font-weight: 600; }
 .group { display: flex; flex-direction: column; gap: 10px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
@@ -505,6 +512,7 @@ label.f { display: flex; flex-direction: column; gap: 7px; font-size: 11px; colo
 .echo-switch:disabled { opacity: 0.45; cursor: not-allowed; }
 .echo-error { color: var(--warn); }
 .sel {
+  min-width: 0; width: 100%; text-overflow: ellipsis;
   height: 36px; border-radius: 8px; border: 1px solid var(--line2); background: #0c1015;
   display: flex; align-items: center; gap: 9px; padding: 0 12px; font-size: 12px;
 }
@@ -512,6 +520,7 @@ label.f { display: flex; flex-direction: column; gap: 7px; font-size: 11px; colo
 .sel .chev { margin-left: auto; color: var(--tx3); font-size: 10px; }
 .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
 .card { border: 1px solid var(--line); border-radius: 9px; background: var(--surf); padding: 12px; display: flex; flex-direction: column; gap: 7px; }
+.card:disabled { color: var(--tx3); cursor: not-allowed; }
 .card.on { border-color: var(--acc-dim); background: linear-gradient(180deg, rgba(95, 227, 161, 0.09), rgba(95, 227, 161, 0.02)); box-shadow: 0 0 0 1px var(--acc-dim) inset; }
 .card .t { font-size: 12.5px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
 .card .d { font-size: 10.5px; color: var(--tx3); line-height: 1.5; }
